@@ -1,0 +1,30 @@
+[package]
+name = "ctds-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Tier 3 append-only SQLite WAL ledger, immutable read pool, and 0600 atomic configuration persistence"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+sqlcipher = []
+
+[dependencies]
+ctds-core = { workspace = true }
+ctds-governance = { workspace = true }
+ctds-ledger = { workspace = true }
+ctds-types = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+sha2 = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,33 @@
+[package]
+name = "ctds-connectors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Tier 3 read-only southbound adapters (AirGradient HTTP/MQTT/Cloud, optional non-biometric bed microenv, and supervisor)"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+eight-sleep = []
+
+[dependencies]
+chrono = { workspace = true }
+ctds-core = { workspace = true }
+ctds-governance = { workspace = true }
+ctds-ledger = { workspace = true }
+ctds-types = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ctds-storage = { workspace = true }
+proptest = { workspace = true }
+tempfile = { workspace = true }
