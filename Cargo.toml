@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ctds-types",
+    "crates/ctds-ledger",
+    "crates/ctds-governance",
+    "crates/ctds-core",
+    "crates/ctds-storage",
+    "crates/ctds-connectors",
+    "crates/ctds-http",
+    "crates/ctds-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+authors = ["CTDS Engineering"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+float_cmp = "deny"
+indexing_slicing = "warn"
+
+[workspace.dependencies]
+# Internal 5-Tier strict DAG crates
+ctds-types = { path = "crates/ctds-types" }
+ctds-ledger = { path = "crates/ctds-ledger" }
+ctds-governance = { path = "crates/ctds-governance" }
+ctds-core = { path = "crates/ctds-core" }
+ctds-storage = { path = "crates/ctds-storage" }
+ctds-connectors = { path = "crates/ctds-connectors" }
+ctds-http = { path = "crates/ctds-http" }
+
+# Error handling (thiserror for libraries; anyhow strictly restricted to ctds-cli binary)
+thiserror = "2.0.12"
+anyhow = "1.0.97"
+
+# Serialization, time & secret zeroization
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = { version = "1.0.140", features = ["preserve_order", "float_roundtrip"] }
+chrono = { version = "0.4.40", default-features = false, features = ["std", "serde"] }
+zeroize = { version = "1.8.1", features = ["derive"] }
+ryu = "1.0.20"
+
+# Cryptography & constant-time verification
+sha2 = "0.10.8"
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["std", "zeroize"] }
+subtle = "2.6.1"
+hex = "0.4.3"
+
+# Observability (structured tracing; secrets redacted by type)
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt", "json"] }
+
+# Local-first append-only storage & POSIX file flags
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+libc = "0.2.171"
+
+# Async runtime, HTTP server & pure-Rust TLS HTTP client (zero OpenSSL)
+tokio = { version = "1.44.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tokio-util = "0.7.14"
+reqwest = { version = "0.12.15", default-features = false, features = ["rustls-tls-native-roots", "gzip"] }
+axum = { version = "0.8.1", default-features = false, features = ["http1", "tokio", "query", "json"] }
+tower = { version = "0.5.2", default-features = false, features = ["util"] }
+
+# CLI & hidden terminal password prompting
+clap = { version = "4.5.32", features = ["derive"] }
+rpassword = "7.3.1"
+
+# Verification & property-based testing
+proptest = "1.6.0"
+tempfile = "3.19.1"

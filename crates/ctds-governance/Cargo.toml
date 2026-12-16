@@ -1,0 +1,22 @@
+[package]
+name = "ctds-governance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Tier 1 capability tokens, read-only protocol guards, sensitive-field sanitization, redaction, and pure lifecycle state machines"
+
+[lints]
+workspace = true
+
+[dependencies]
+ctds-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

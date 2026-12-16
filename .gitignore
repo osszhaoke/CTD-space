@@ -20,3 +20,4 @@ secrets/
 /artifacts/*.tar*
 /*.zip
 *.zip
+/target/

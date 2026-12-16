@@ -1,0 +1,21 @@
+[package]
+name = "ctds-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Tier 0 zero-I/O domain primitives, finite numbers, redacted secrets, spatial tree, and metric catalog for CTDS"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }
