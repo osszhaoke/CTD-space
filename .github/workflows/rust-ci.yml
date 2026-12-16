@@ -1,0 +1,58 @@
+name: CTDS Rust Workspace CI Gate
+
+on:
+  push:
+    branches: [main, "release/**", "feat/**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CTDS_TEST_SANDBOX: "1"
+
+jobs:
+  verify:
+    name: Format, Clippy (-D warnings), Tests, Rustdoc & Supply-Chain Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Static lint gate — default features (cargo clippy -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Static lint gate — all features (cargo clippy --all-features -D warnings)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Unit, golden & proptest suite — default features
+        run: cargo test --workspace --locked
+
+      - name: Unit, golden & proptest suite — all features
+        run: cargo test --workspace --all-features --locked
+
+      - name: Rustdoc zero-warning gate
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --all-features
+
+      - name: Verify zero OpenSSL C dependency in Cargo.lock
+        run: "! grep -q 'name = \"openssl-sys\"' Cargo.lock"
+
+      - name: Run self-test binary sandbox
+        run: cargo run --locked -p ctds-cli -- self-test
+
+      - name: Supply-chain & license audit (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: check advisories bans licenses sources

@@ -1,0 +1,35 @@
+# StarMap (CTDS) · Single-Binary Rust Container Image (Zero Python Runtime, Embedded 4SEAS UI)
+FROM rust:1.85-bookworm AS builder
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock deny.toml ./
+COPY crates ./crates
+COPY development/ctds/room_display/static ./development/ctds/room_display/static
+
+RUN cargo build --release --locked -p ctds-cli
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 ctds \
+    && useradd --uid 10001 --gid ctds --create-home --shell /usr/sbin/nologin ctds \
+    && mkdir -p /app/var/ctds-c01 \
+    && chown -R ctds:ctds /app
+
+WORKDIR /app
+COPY --from=builder /src/target/release/ctds /usr/local/bin/ctds
+
+USER ctds:ctds
+ENV TZ=Asia/Shanghai
+ENV CTDS_LISTEN_HOST=0.0.0.0
+ENV CTDS_IN_CONTAINER=1
+
+EXPOSE 8765 1883
+VOLUME ["/app/var"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD curl -fsS -H "Host: 127.0.0.1:8765" http://127.0.0.1:8765/healthz || exit 1
+
+CMD ["sh", "-c", "ctds --config /app/var/ctds-c01/config.json init-config && ctds --config /app/var/ctds-c01/config.json migrate-config && exec ctds --config /app/var/ctds-c01/config.json serve --host 0.0.0.0"]

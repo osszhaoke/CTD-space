@@ -1,0 +1,42 @@
+[package]
+name = "ctds-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Tier 4 single-binary CLI, detached background daemon controller, ledger verifier, and self-test composition root for CTDS"
+
+[[bin]]
+name = "ctds"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+eight-sleep = ["ctds-connectors/eight-sleep"]
+sqlcipher = ["ctds-storage/sqlcipher"]
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+ctds-connectors = { workspace = true }
+ctds-core = { workspace = true }
+ctds-governance = { workspace = true }
+ctds-http = { workspace = true }
+ctds-ledger = { workspace = true }
+ctds-storage = { workspace = true }
+ctds-types = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+reqwest = { workspace = true }
+rpassword = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
