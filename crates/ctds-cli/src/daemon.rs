@@ -1,9 +1,9 @@
 //! Detached background daemon controller (`ctds service {start,stop,restart,status}`),
 //! replacing `delivery/scripts/service_control.py` with 100% safe Rust (`#![deny(unsafe_code)]`).
 
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -146,6 +146,7 @@ async fn service_start(
         .custom_flags(libc::O_NOFOLLOW)
         .open(&log_file)
         .with_context(|| format!("failed to open daemon log `{}`", log_file.display()))?;
+    let _ = fs::set_permissions(&log_file, Permissions::from_mode(0o600));
     let log_err = log_out
         .try_clone()
         .context("failed to clone daemon log file descriptor")?;

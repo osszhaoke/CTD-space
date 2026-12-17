@@ -105,7 +105,8 @@ pub fn cmd_verify_ledger(
 /// Returns an error if temporary sandbox creation or immutable snapshot inspection fails.
 pub async fn cmd_self_test(config_path: &Path, db_override: Option<&Path>) -> Result<i32> {
     let real_db = Path::new(REAL_PROD_DB_REL_PATH);
-    let sha_before = if real_db.is_file() {
+    let live_wal_active = Path::new(&format!("{REAL_PROD_DB_REL_PATH}-wal")).exists();
+    let sha_before = if real_db.is_file() && !live_wal_active {
         Some(compute_file_sha256(real_db)?)
     } else {
         None

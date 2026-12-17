@@ -8,7 +8,7 @@ use ctds_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config_model::{BedConnectorMode, NodeConfig};
+use crate::config_model::NodeConfig;
 use crate::downsample::{
     downsample_minmax, downsample_uniform, CARD_TREND_MAX_POINTS, HISTORY_SERIES_MAX_POINTS,
     MODAL_MINMAX_MAX_POINTS,
@@ -789,6 +789,3 @@ const fn bed_metric_source_rule(mid: MetricId) -> &'static str {
         _ => "airgradient",
     }
 }
-
-#[allow(dead_code)]
-const _: BedConnectorMode = BedConnectorMode::Ready;

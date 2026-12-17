@@ -65,12 +65,15 @@ pub fn validate_workspace_dag() -> Result<()> {
 }
 
 fn init_tracing(verbose: bool) {
+    use std::io::IsTerminal;
     let default_level = if verbose { "debug" } else { "info" };
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+    let is_tty = std::io::stderr().is_terminal();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(true)
+        .with_ansi(is_tty)
         .with_writer(std::io::stderr)
         .try_init();
 }

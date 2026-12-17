@@ -115,6 +115,7 @@ chmod 0600 "$STAGE_ZIP"
 
 echo "[5/5] 正在解压新包并执行包内自检..."
 if ! (cd "$STAGE_DIR" && unzip -q "$ROOT_DIR/$STAGE_ZIP" && cd StarMap-C01-Mac \
+      && ( [[ ! -x ./bin/ctds ]] || ./bin/ctds --config var/ctds-c01/config.json self-test >/dev/null 2>&1 ) \
       && PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display self-test >/dev/null 2>&1); then
   echo "[ERROR] 新交付包解压自检失败，已保留原交付包，未替换。" >&2
   exit 1

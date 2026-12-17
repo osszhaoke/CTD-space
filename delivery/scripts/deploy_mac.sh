@@ -37,7 +37,18 @@ echo "============================================================"
 echo "  StarMap C01 · 睡眠房 Mac 一键部署与自检"
 echo "============================================================"
 
-# 1. 查找 Python 3.9+（macOS 自带的 /usr/bin/python3 3.9 即可）
+# 0. 优先检测原生 Rust 单文件引擎（零外部运行时依赖，内置 rustls 系统根证书）
+RUST_BIN=""
+if [[ "${CTDS_ENGINE:-auto}" != "python" ]]; then
+  for rc in "$ROOT_DIR/target/release/ctds" "$ROOT_DIR/bin/ctds"; do
+    if [[ -x "$rc" ]]; then
+      RUST_BIN="$rc"
+      break
+    fi
+  done
+fi
+
+# 1. 查找 Python 3.9+（用于辅助 JSON 解析或无预编译二进制时的回退运行）
 PY_BIN=""
 for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3 || true)" /usr/bin/python3; do
   if [[ -n "$cand" && -x "$cand" ]]; then
@@ -48,11 +59,23 @@ for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v pytho
   fi
 done
 
-if [[ -z "$PY_BIN" ]]; then
-  echo "[ERROR] 未检测到 Python 3.9+。请在终端运行 xcode-select --install 安装命令行工具（自带 Python 3），或安装 Homebrew 版 Python 后重试。" >&2
+if [[ -z "$RUST_BIN" && -z "$PY_BIN" ]]; then
+  echo "[ERROR] 未检测到 Rust ctds 引擎或 Python 3.9+。请在终端运行 xcode-select --install 安装命令行工具后重试。" >&2
   exit 1
 fi
-echo "[1/4] Python 环境就绪: $("$PY_BIN" --version) ($PY_BIN)"
+if [[ -n "$RUST_BIN" ]]; then
+  echo "[1/4] 原生 Rust 单文件引擎就绪: $RUST_BIN"
+else
+  echo "[1/4] Python 环境就绪: $("$PY_BIN" --version) ($PY_BIN)"
+fi
+
+run_ctds_cli() {
+  if [[ -n "$RUST_BIN" ]]; then
+    "$RUST_BIN" --config var/ctds-c01/config.json "$@"
+  else
+    PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json "$@"
+  fi
+}
 
 # 检查 Python HTTPS 证书链（自动解决 macOS python.org 安装包未装证书的问题）
 # 只有"证书校验失败"才修复：HTTP 404 等状态码说明 TLS 已通过；断网/超时不归因于证书。
@@ -71,7 +94,9 @@ except Exception:
     pass
 '
 TLS_RC=0
-"$PY_BIN" -c "$TLS_PROBE" >/dev/null 2>&1 || TLS_RC=$?
+if [[ -z "$RUST_BIN" && -n "$PY_BIN" ]]; then
+  "$PY_BIN" -c "$TLS_PROBE" >/dev/null 2>&1 || TLS_RC=$?
+fi
 if [[ "$TLS_RC" -eq 3 ]]; then
   PY_VER="$("$PY_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo '')"
   CERT_CMD="/Applications/Python ${PY_VER}/Install Certificates.command"
@@ -96,20 +121,21 @@ if [[ ! -f var/ctds-c01/config.json ]]; then
   elif [[ -f var/ctds-c01/seed_config.json ]]; then
     cp var/ctds-c01/seed_config.json var/ctds-c01/config.json
   else
-    if ! PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json init-config; then
+    if ! run_ctds_cli init-config; then
       echo "[ERROR] 初始化默认配置文件失败，请检查环境或权限。" >&2
       exit 1
     fi
   fi
 fi
-if ! PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json migrate-config; then
+chmod 0600 var/ctds-c01/config.json 2>/dev/null || true
+if ! run_ctds_cli migrate-config; then
   echo "[ERROR] 迁移或规范化现有配置文件失败，请检查 var/ctds-c01/config.json。" >&2
   exit 1
 fi
 
 # 3. 局域网自动发现 AirGradient 并自助更新连接
 echo "[2/4] 正在扫描当前网段内的 AirGradient 监测器..."
-BIND_JSON="$(PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json auto-bind)"
+BIND_JSON="$(run_ctds_cli auto-bind)"
 echo "      绑定结果: $BIND_JSON"
 
 AG_MODE="$("$PY_BIN" -B -c '
@@ -168,9 +194,23 @@ except Exception:
 
 ES_DISPLAY_STATUS="待接入"
 
+run_interactive_bind_es() {
+  if [[ -n "$RUST_BIN" ]]; then
+    local es_email="" es_pw=""
+    read -r -p "请输入 Eight Sleep 账号邮箱: " es_email || return 1
+    es_email="$(printf '%s' "$es_email" | tr -d '[:space:]')"
+    [[ -n "$es_email" ]] || return 1
+    read -r -s -p "请输入 Eight Sleep 账号密码 (输入不回显): " es_pw || { echo ""; return 1; }
+    echo ""
+    printf '%s\n' "$es_pw" | "$RUST_BIN" --config var/ctds-c01/config.json bind-eight-sleep --mode live --email "$es_email" --password-stdin
+  else
+    PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json bind-eight-sleep
+  fi
+}
+
 if [[ "$ES_HAS_CRED" -eq 1 ]]; then
   echo "      检测到包内已有 Eight Sleep 凭据，正在静默验证连通性..."
-  CHECK_RES="$(PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json bind-eight-sleep --check 2>/dev/null || true)"
+  CHECK_RES="$(run_ctds_cli bind-eight-sleep --check 2>/dev/null || true)"
   if echo "$CHECK_RES" | grep -q '"outcome": "OK"'; then
     echo "      Eight Sleep: 已接入 (LIVE)，验证成功。"
     ES_DISPLAY_STATUS="在线"
@@ -187,7 +227,7 @@ if [[ "$ES_HAS_CRED" -eq 1 ]]; then
       read -r -p "Eight Sleep 认证失败，是否重新输入账号密码？[Y/n] " yn || yn="y"
       yn="${yn:-y}"
       if [[ "$yn" =~ ^[yY]$ ]]; then
-        if PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json bind-eight-sleep; then
+        if run_interactive_bind_es; then
           ES_DISPLAY_STATUS="在线"
         else
           ES_DISPLAY_STATUS="认证失效"
@@ -201,7 +241,7 @@ else
     read -r -p "是否现在接入 Eight Sleep？[Y/n] " yn || yn="y"
     yn="${yn:-y}"
     if [[ "$yn" =~ ^[yY]$ ]]; then
-      if PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json bind-eight-sleep; then
+      if run_interactive_bind_es; then
         MODE_NOW="$("$PY_BIN" -B -c '
 import json
 try:
@@ -230,7 +270,7 @@ fi
 
 # 4. 自动执行全量单元与端到端自检测试
 echo "[3/4] 正在执行自动化测试套件与大屏自检..."
-TEST_JSON="$(PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json self-test)"
+TEST_JSON="$(run_ctds_cli self-test)"
 echo "      测试结果: $TEST_JSON"
 
 # 5. 重启后台大屏与持续采集守护进程（含断线重连自动重发现）
@@ -238,7 +278,7 @@ echo "[4/4] 正在启动本机环回大屏服务 (http://127.0.0.1:8765/)..."
 if [[ -f var/ctds-c01/daemon.pid ]]; then
   OLD_PID="$(cat var/ctds-c01/daemon.pid 2>/dev/null || true)"
   if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
-    if ps -p "$OLD_PID" -o command= 2>/dev/null | grep -q "room_display"; then
+    if ps -p "$OLD_PID" -o command= 2>/dev/null | grep -Eq "room_display|(^|/)ctds([[:space:]]|$)"; then
       echo "      检测到运行中的旧实例 (PID $OLD_PID)，正在精确终止..."
       kill "$OLD_PID" 2>/dev/null || true
       for _ in {1..20}; do
@@ -251,17 +291,17 @@ if [[ -f var/ctds-c01/daemon.pid ]]; then
         kill -9 "$OLD_PID" 2>/dev/null || true
       fi
     else
-      echo "      PID $OLD_PID 未匹配 room_display 进程，跳过终止以防误杀。"
+      echo "      PID $OLD_PID 未匹配 CTDS 守护进程，跳过终止以防误杀。"
     fi
   fi
   rm -f var/ctds-c01/daemon.pid
 fi
 
-# 检查端口 8765 是否被遗留 room_display 实例占用（消除 pid 文件不同步隐患）
+# 检查端口 8765 是否被遗留 room_display / ctds 实例占用（消除 pid 文件不同步隐患）
 if command -v lsof >/dev/null 2>&1; then
   # 只取监听进程（不含浏览器等客户端连接），可能多行，逐个核对命令行后再终止
   for PORT_PID in $(lsof -nP -ti tcp:8765 -sTCP:LISTEN 2>/dev/null || true); do
-    if kill -0 "$PORT_PID" 2>/dev/null && ps -p "$PORT_PID" -o command= 2>/dev/null | grep -q "room_display"; then
+    if kill -0 "$PORT_PID" 2>/dev/null && ps -p "$PORT_PID" -o command= 2>/dev/null | grep -Eq "room_display|(^|/)ctds([[:space:]]|$)"; then
       echo "      检测到端口 8765 监听中的实例 (PID $PORT_PID)，正在精确终止..."
       kill "$PORT_PID" 2>/dev/null || true
       for _ in {1..20}; do
@@ -282,10 +322,18 @@ if [[ "$ALLOW_LAN" -eq 1 ]]; then
   EXTRA_RUN_ARGS="--lan"
 fi
 
-nohup env PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json run $EXTRA_RUN_ARGS \
-  > var/ctds-c01/daemon.log 2>&1 &
+touch var/ctds-c01/daemon.log
+chmod 0600 var/ctds-c01/daemon.log 2>/dev/null || true
+if [[ -n "$RUST_BIN" ]]; then
+  nohup "$RUST_BIN" --config var/ctds-c01/config.json serve $EXTRA_RUN_ARGS \
+    >> var/ctds-c01/daemon.log 2>&1 &
+else
+  nohup env PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json run $EXTRA_RUN_ARGS \
+    >> var/ctds-c01/daemon.log 2>&1 &
+fi
 NEW_PID=$!
 echo "$NEW_PID" > var/ctds-c01/daemon.pid
+chmod 0600 var/ctds-c01/daemon.pid 2>/dev/null || true
 
 READY=0
 for _ in {1..20}; do

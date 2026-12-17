@@ -382,6 +382,9 @@ mod tests {
             return Ok(());
         }
 
+        let has_live_wal = workspace_root
+            .join("var/ctds-c01/ctds_c01.sqlite3-wal")
+            .exists();
         let sha_before = compute_file_sha256(&real_db).map_err(|source| StorageError::Io {
             path: real_db.clone(),
             source,
@@ -419,14 +422,75 @@ mod tests {
             }
         }
 
-        let sha_after = compute_file_sha256(&real_db).map_err(|source| StorageError::Io {
-            path: real_db,
-            source,
-        })?;
-        assert_eq!(
-            sha_before, sha_after,
-            "ImmutableSnapshot read pool MUST NEVER mutate a single byte of real ctds_c01.sqlite3"
-        );
+        if !has_live_wal {
+            let sha_after = compute_file_sha256(&real_db).map_err(|source| StorageError::Io {
+                path: real_db,
+                source,
+            })?;
+            assert_eq!(
+                sha_before, sha_after,
+                "ImmutableSnapshot read pool MUST NEVER mutate a single byte of quiescent ctds_c01.sqlite3"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_query_plans_use_covering_composite_indexes_without_table_scans_or_temp_btrees(
+    ) -> Result<(), StorageError> {
+        let conn = rusqlite::Connection::open_in_memory()?;
+        conn.execute_batch(LEDGER_DDL)?;
+
+        let queries = [
+            (
+                "latest_observation_observed",
+                format!(
+                    "EXPLAIN QUERY PLAN SELECT event_id FROM observation
+                     WHERE room_id='demo-room-01' AND metric_id='co2' AND data_provenance='LIVE' AND value_status='OBSERVED'
+                     ORDER BY {SQL_EFFECTIVE_TIME_EXPR} DESC LIMIT 1"
+                ),
+            ),
+            (
+                "latest_observation_any",
+                format!(
+                    "EXPLAIN QUERY PLAN SELECT event_id FROM observation
+                     WHERE room_id='demo-room-01' AND metric_id='co2' AND data_provenance='LIVE'
+                     ORDER BY {SQL_EFFECTIVE_TIME_EXPR} DESC LIMIT 1"
+                ),
+            ),
+            (
+                "series_desc_limit",
+                format!(
+                    "EXPLAIN QUERY PLAN SELECT {SQL_EFFECTIVE_TIME_EXPR} AS t, value FROM observation
+                     WHERE room_id='demo-room-01' AND metric_id='co2' AND data_provenance='LIVE'
+                       AND value_status='OBSERVED' AND {SQL_EFFECTIVE_TIME_EXPR} >= '2026-01-01T00:00:00.000Z'
+                     ORDER BY {SQL_EFFECTIVE_TIME_EXPR} DESC LIMIT 288"
+                ),
+            ),
+            (
+                "verified_live_metrics",
+                "EXPLAIN QUERY PLAN SELECT DISTINCT metric_id FROM observation
+                 WHERE source_id='ag-room-01' AND value_status='OBSERVED' AND data_provenance='LIVE'
+                 ORDER BY metric_id ASC"
+                    .to_owned(),
+            ),
+        ];
+
+        for (name, eqp_sql) in queries {
+            let mut stmt = conn.prepare(&eqp_sql)?;
+            let details: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let joined = details.join(" | ");
+            assert!(
+                !joined.contains("SCAN observation"),
+                "{name} must never full-scan observation: {joined}"
+            );
+            assert!(
+                !joined.contains("USE TEMP B-TREE"),
+                "{name} must never materialize a temporary sort/distinct B-Tree: {joined}"
+            );
+        }
         Ok(())
     }
 }

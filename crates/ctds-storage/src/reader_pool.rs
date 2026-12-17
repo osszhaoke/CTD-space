@@ -292,7 +292,7 @@ impl ReadOnlyStore for SqliteReaderPool {
                             data_provenance, source_event_identity, revision
                      FROM observation
                      WHERE room_id=?1 AND metric_id=?2 AND data_provenance=?3 AND value_status='OBSERVED'
-                     ORDER BY ({SQL_EFFECTIVE_TIME_EXPR}) DESC, rowid DESC LIMIT 1"
+                     ORDER BY {SQL_EFFECTIVE_TIME_EXPR} DESC LIMIT 1"
                 )
             } else {
                 format!(
@@ -301,7 +301,7 @@ impl ReadOnlyStore for SqliteReaderPool {
                             data_provenance, source_event_identity, revision
                      FROM observation
                      WHERE room_id=?1 AND metric_id=?2 AND data_provenance=?3
-                     ORDER BY ({SQL_EFFECTIVE_TIME_EXPR}) DESC, rowid DESC LIMIT 1"
+                     ORDER BY {SQL_EFFECTIVE_TIME_EXPR} DESC LIMIT 1"
                 )
             };
             let mut stmt = conn.prepare_cached(&sql)?;
@@ -329,11 +329,11 @@ impl ReadOnlyStore for SqliteReaderPool {
             match (until_exclusive, limit) {
                 (None, None) => {
                     let sql = format!(
-                        "SELECT ({SQL_EFFECTIVE_TIME_EXPR}) AS t, value
+                        "SELECT {SQL_EFFECTIVE_TIME_EXPR} AS t, value
                          FROM observation
                          WHERE room_id=?1 AND metric_id=?2 AND data_provenance=?3
-                           AND value_status='OBSERVED' AND ({SQL_EFFECTIVE_TIME_EXPR}) >= ?4
-                         ORDER BY ({SQL_EFFECTIVE_TIME_EXPR}) ASC, rowid ASC"
+                           AND value_status='OBSERVED' AND {SQL_EFFECTIVE_TIME_EXPR} >= ?4
+                         ORDER BY {SQL_EFFECTIVE_TIME_EXPR} ASC"
                     );
                     let mut stmt = conn.prepare_cached(&sql)?;
                     let rows = stmt.query_map(
@@ -350,11 +350,11 @@ impl ReadOnlyStore for SqliteReaderPool {
                 (None, Some(lim)) => {
                     // Match `store.py:190-196`: DESC LIMIT ? then reverse so newest points are retained!
                     let sql = format!(
-                        "SELECT ({SQL_EFFECTIVE_TIME_EXPR}) AS t, value
+                        "SELECT {SQL_EFFECTIVE_TIME_EXPR} AS t, value
                          FROM observation
                          WHERE room_id=?1 AND metric_id=?2 AND data_provenance=?3
-                           AND value_status='OBSERVED' AND ({SQL_EFFECTIVE_TIME_EXPR}) >= ?4
-                         ORDER BY ({SQL_EFFECTIVE_TIME_EXPR}) DESC, rowid DESC LIMIT ?5"
+                           AND value_status='OBSERVED' AND {SQL_EFFECTIVE_TIME_EXPR} >= ?4
+                         ORDER BY {SQL_EFFECTIVE_TIME_EXPR} DESC LIMIT ?5"
                     );
                     let lim_i64 = i64::try_from(lim).unwrap_or(i64::MAX);
                     let mut stmt = conn.prepare_cached(&sql)?;
@@ -378,13 +378,13 @@ impl ReadOnlyStore for SqliteReaderPool {
                         .and_then(|l| i64::try_from(l).ok())
                         .unwrap_or(i64::MAX);
                     let sql = format!(
-                        "SELECT ({SQL_EFFECTIVE_TIME_EXPR}) AS t, value
+                        "SELECT {SQL_EFFECTIVE_TIME_EXPR} AS t, value
                          FROM observation
                          WHERE room_id=?1 AND metric_id=?2 AND data_provenance=?3
                            AND value_status='OBSERVED'
-                           AND ({SQL_EFFECTIVE_TIME_EXPR}) >= ?4
-                           AND ({SQL_EFFECTIVE_TIME_EXPR}) < ?5
-                         ORDER BY ({SQL_EFFECTIVE_TIME_EXPR}) ASC, rowid ASC LIMIT ?6"
+                           AND {SQL_EFFECTIVE_TIME_EXPR} >= ?4
+                           AND {SQL_EFFECTIVE_TIME_EXPR} < ?5
+                         ORDER BY {SQL_EFFECTIVE_TIME_EXPR} ASC LIMIT ?6"
                     );
                     let mut stmt = conn.prepare_cached(&sql)?;
                     let rows = stmt.query_map(

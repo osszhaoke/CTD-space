@@ -101,27 +101,54 @@ pub async fn probe_airgradient_candidate(
     })
 }
 
+/// Builds the bounded set of RFC 1918 gateway-style route probe targets used by
+/// [`detect_local_private_ipv4s`].
+///
+/// Covers every `192.168.c.1` (`c = 0..=255`), common `172.b.c.1` (`b = 16..=31`) home/office/hotspot
+/// subnets, and every `10.b.0.1` plus common `10.0.c.1` subnets. A system-wide TUN/VPN default
+/// route (Clash, Surge, Tailscale exit nodes, ...) only captures destinations it does not
+/// explicitly exclude, while directly attached Wi-Fi/Ethernet `/24` routes always win by
+/// longest-prefix match — so at least one probe resolves to the physical interface address.
+#[must_use]
+pub fn local_route_probe_targets() -> Vec<Ipv4Addr> {
+    let mut out = Vec::with_capacity(256 + 16 * 7 + 256 + 3);
+    for c in 0_u8..=255 {
+        out.push(Ipv4Addr::new(192, 168, c, 1));
+    }
+    for b in 16_u8..=31 {
+        for c in [0_u8, 1, 10, 16, 20, 31, 100] {
+            out.push(Ipv4Addr::new(172, b, c, 1));
+        }
+    }
+    for b in 0_u8..=255 {
+        out.push(Ipv4Addr::new(10, b, 0, 1));
+    }
+    for c in [1_u8, 10, 100] {
+        out.push(Ipv4Addr::new(10, 0, c, 1));
+    }
+    out
+}
+
 /// Enumerates local RFC 1918 private unicast IPv4 addresses using kernel routing-table socket queries
 /// (100% safe Rust, zero `ifconfig` subprocesses, zero packets sent on the wire).
+///
+/// `UdpSocket::connect` only performs a kernel route lookup (no datagram is transmitted), so
+/// probing ~630 candidate gateways completes in tens of milliseconds and remains correct when a
+/// TUN/VPN interface owns the default route.
 #[must_use]
 pub fn detect_local_private_ipv4s() -> Vec<Ipv4Addr> {
-    let probe_targets = [
-        "192.168.1.1:9",
-        "192.168.0.1:9",
-        "192.168.31.1:9",
-        "10.0.0.1:9",
-        "172.16.0.1:9",
-    ];
     let mut found = BTreeSet::new();
-    for target in probe_targets {
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-            if sock.connect(target).is_ok() {
-                if let Ok(local) = sock.local_addr() {
-                    if let IpAddr::V4(v4) = local.ip() {
-                        if is_private_unicast_ipv4(v4) {
-                            found.insert(v4);
-                        }
-                    }
+    for target in local_route_probe_targets() {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect((target, 9)).is_err() {
+            continue;
+        }
+        if let Ok(local) = sock.local_addr() {
+            if let IpAddr::V4(v4) = local.ip() {
+                if is_private_unicast_ipv4(v4) {
+                    found.insert(v4);
                 }
             }
         }
@@ -230,4 +257,24 @@ fn is_private_unicast_ipv4(ip: Ipv4Addr) -> bool {
         return false;
     }
     ip.is_private()
+}
+
+#[cfg(test)]
+mod route_probe_tests {
+    use super::{is_private_unicast_ipv4, local_route_probe_targets};
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn route_probe_targets_cover_all_rfc1918_blocks_and_exclude_non_private() {
+        let targets = local_route_probe_targets();
+        assert!(targets.contains(&Ipv4Addr::new(192, 168, 2, 1)));
+        assert!(targets.contains(&Ipv4Addr::new(192, 168, 50, 1)));
+        assert!(targets.contains(&Ipv4Addr::new(172, 20, 10, 1)));
+        assert!(targets.contains(&Ipv4Addr::new(10, 8, 0, 1)));
+        assert!(targets.iter().all(|ip| ip.is_private()));
+        assert!(targets.len() < 700);
+        assert!(!is_private_unicast_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(!is_private_unicast_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_private_unicast_ipv4(Ipv4Addr::new(172, 20, 10, 3)));
+    }
 }

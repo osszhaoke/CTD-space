@@ -47,6 +47,11 @@ CREATE TABLE IF NOT EXISTS ingestion_attempt (
   observations_written INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_attempt_src_time ON ingestion_attempt(source_id, request_started_at);
+CREATE INDEX IF NOT EXISTS ix_attempt_src_prov_time ON ingestion_attempt(
+  source_id,
+  data_provenance,
+  request_started_at
+);
 
 CREATE TABLE IF NOT EXISTS observation (
   event_id TEXT PRIMARY KEY,
@@ -70,6 +75,25 @@ CREATE INDEX IF NOT EXISTS ix_obs_room_metric_coalesce_time ON observation(
   room_id,
   metric_id,
   COALESCE(provider_observed_at, gateway_received_at)
+);
+CREATE INDEX IF NOT EXISTS ix_obs_room_metric_prov_status_time ON observation(
+  room_id,
+  metric_id,
+  data_provenance,
+  value_status,
+  COALESCE(provider_observed_at, gateway_received_at)
+);
+CREATE INDEX IF NOT EXISTS ix_obs_room_metric_prov_time ON observation(
+  room_id,
+  metric_id,
+  data_provenance,
+  COALESCE(provider_observed_at, gateway_received_at)
+);
+CREATE INDEX IF NOT EXISTS ix_obs_src_prov_status_metric ON observation(
+  source_id,
+  data_provenance,
+  value_status,
+  metric_id
 );
 
 CREATE TABLE IF NOT EXISTS display_settings (

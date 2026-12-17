@@ -200,6 +200,7 @@ def build_bundle(out_zip: Path = None) -> dict:
         Path("delivery/scripts/verify_manifest.py"),
         Path("delivery/manifest.lock.json"),
         Path("Dockerfile"),
+        Path("Dockerfile.rust"),
         Path("docker-compose.yml"),
         Path("docs/operations/DEPLOYMENT_AND_RUNBOOK_ZH.md"),
         Path("docs/operations/com.ctds.room-display.plist"),
@@ -223,6 +224,13 @@ def build_bundle(out_zip: Path = None) -> dict:
             arc = f"{BUNDLE_ROOT}/{rel.as_posix()}"
             mode = 0o755 if rel.suffix in (".sh", ".command") else 0o644
             zf.writestr(_write_exec_info(arc, mode), full.read_bytes())
+
+        # Prebuilt single-file Rust engine (`bin/ctds`, 0755) if compiled locally
+        for rust_rel in ("target/release/ctds", "bin/ctds"):
+            rust_bin = ROOT / rust_rel
+            if rust_bin.is_file() and os.access(rust_bin, os.X_OK):
+                zf.writestr(_write_exec_info(f"{BUNDLE_ROOT}/bin/ctds", 0o755), rust_bin.read_bytes())
+                break
 
         # Config template
         zf.writestr(

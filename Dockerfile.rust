@@ -6,7 +6,7 @@ COPY Cargo.toml Cargo.lock deny.toml ./
 COPY crates ./crates
 COPY development/ctds/room_display/static ./development/ctds/room_display/static
 
-RUN cargo build --release --locked -p ctds-cli
+RUN cargo build --release --locked -p ctds-cli --features eight-sleep
 
 FROM debian:bookworm-slim AS runtime
 

@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
-# StarMap C01 · 局域网跨机访问一键诊断双击启动器
+# StarMap C01 · 局域网跨机访问一键诊断双击启动器（Rust 原生引擎优先 + 桌面脱敏报告回退兼容）
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
+
+CFG_PATH="$DIR/var/ctds-c01/config.json"
+RUST_BIN=""
+if [[ "${CTDS_ENGINE:-auto}" != "python" ]]; then
+  for rc in "$DIR/target/release/ctds" "$DIR/bin/ctds"; do
+    if [[ -x "$rc" ]]; then
+      RUST_BIN="$rc"
+      break
+    fi
+  done
+fi
 
 PY_BIN=""
 for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3 || true)" /usr/bin/python3; do
@@ -14,8 +25,20 @@ for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v pytho
   fi
 done
 
+if [[ -n "$RUST_BIN" ]]; then
+  echo "=== [Rust 原生局域网网段与脱敏运行态探针] ==="
+  if [[ -z "$PY_BIN" ]]; then
+    OUT_FILE="$HOME/Desktop/StarMap_LAN_诊断报告_$(date +%Y%m%d_%H%M%S).json"
+    "$RUST_BIN" --config "$CFG_PATH" diag lan | tee "$OUT_FILE"
+    command -v open >/dev/null 2>&1 && open -R "$OUT_FILE" || true
+    exit 0
+  fi
+  "$RUST_BIN" --config "$CFG_PATH" diag lan || true
+  echo ""
+fi
+
 if [[ -z "$PY_BIN" ]]; then
-  echo "[ERROR] 未检测到 Python 3.9+ 运行时。" >&2
+  echo "[ERROR] 未检测到 Rust ctds 引擎或 Python 3.9+ 运行时。" >&2
   exit 1
 fi
 

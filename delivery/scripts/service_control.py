@@ -47,6 +47,16 @@ def get_configured_room_id() -> str:
     return "demo-room-01"
 
 
+def resolve_rust_binary() -> Path | None:
+    if os.environ.get("CTDS_ENGINE", "auto") == "python":
+        return None
+    for rel in ("target/release/ctds", "bin/ctds"):
+        cand = ROOT / rel
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -55,7 +65,7 @@ def is_pid_alive(pid: int) -> bool:
     except OSError:
         return False
 
-    # Verify process command line contains room_display
+    # Verify process command line contains ctds (Rust) or room_display (Python)
     try:
         res = subprocess.run(
             ["ps", "-p", str(pid), "-o", "command="],
@@ -63,8 +73,10 @@ def is_pid_alive(pid: int) -> bool:
             text=True,
             timeout=2,
         )
-        if res.returncode == 0 and "room_display" in res.stdout:
-            return True
+        if res.returncode == 0:
+            cmdline = res.stdout.strip()
+            if "room_display" in cmdline or "/ctds" in cmdline or cmdline.startswith("ctds"):
+                return True
     except Exception:
         pass
     return False
@@ -161,10 +173,14 @@ def cmd_start(args) -> int:
 
     # 2. Not running or unhealthy -> ensure configuration exists and start
     VAR_DIR.mkdir(parents=True, exist_ok=True)
+    rust_bin = resolve_rust_binary()
     if not CONFIG_FILE.is_file():
         # Auto-initialize config if completely missing
-        init_cmd = [sys.executable, "-B", "-m", "room_display", "--config", str(CONFIG_FILE), "init-config"]
-        subprocess.run(init_cmd, cwd=str(ROOT), env=dict(os.environ, PYTHONPATH="development/ctds"), check=False)
+        if rust_bin is not None:
+            subprocess.run([str(rust_bin), "--config", str(CONFIG_FILE), "init-config"], cwd=str(ROOT), check=False)
+        else:
+            init_cmd = [sys.executable, "-B", "-m", "room_display", "--config", str(CONFIG_FILE), "init-config"]
+            subprocess.run(init_cmd, cwd=str(ROOT), env=dict(os.environ, PYTHONPATH="development/ctds"), check=False)
 
     # Clean up stale pid file and orphan listeners
     if PID_FILE.is_file():
@@ -175,8 +191,17 @@ def cmd_start(args) -> int:
     cleanup_stale_listeners(port)
 
     log_fd = open(LOG_FILE, "a", encoding="utf-8")
-    env = dict(os.environ, PYTHONPATH="development/ctds")
-    cmd = [sys.executable, "-B", "-m", "room_display", "--config", str(CONFIG_FILE), "run"]
+    try:
+        os.chmod(LOG_FILE, 0o600)
+    except OSError:
+        pass
+
+    if rust_bin is not None:
+        env = dict(os.environ)
+        cmd = [str(rust_bin), "--config", str(CONFIG_FILE), "serve"]
+    else:
+        env = dict(os.environ, PYTHONPATH="development/ctds")
+        cmd = [sys.executable, "-B", "-m", "room_display", "--config", str(CONFIG_FILE), "run"]
     if getattr(args, "lan", False):
         cmd.append("--lan")
 
@@ -191,6 +216,10 @@ def cmd_start(args) -> int:
         start_new_session=True,
     )
     PID_FILE.write_text(str(proc.pid), encoding="utf-8")
+    try:
+        os.chmod(PID_FILE, 0o600)
+    except OSError:
+        pass
 
     # Poll readyz
     ready = False
@@ -298,7 +327,7 @@ def cmd_status(args) -> int:
 
             cloud_bf = disp.get("cloud_backfill", {})
             if cloud_bf:
-                bf_status = cloud_bf.get("status", "OFF")
+                bf_status = cloud_bf.get("state") or cloud_bf.get("status", "OFF")
                 bf_done = cloud_bf.get("full_backfill_done", False)
                 print(f"    - 云端全量历史同步:      {bf_status} (全量完成: {bf_done})")
     else:

@@ -294,6 +294,7 @@ async fn run_single_bed_round(
 pub struct SupervisorHandle {
     cancel: CancellationToken,
     cloud_tracker: Arc<CloudSyncTracker>,
+    cfg_rx: watch::Receiver<Arc<NodeConfig>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -310,6 +311,13 @@ impl SupervisorHandle {
     #[must_use]
     pub fn cloud_tracker(&self) -> Arc<CloudSyncTracker> {
         Arc::clone(&self.cloud_tracker)
+    }
+
+    /// Subscribes to validated hot-reloaded [`NodeConfig`] revisions broadcast by the supervisor
+    /// (used to keep northbound `SharedNodeConfig` query snapshots in sync without restart).
+    #[must_use]
+    pub fn config_updates(&self) -> watch::Receiver<Arc<NodeConfig>> {
+        self.cfg_rx.clone()
     }
 
     /// Signals graceful shutdown across all supervised source loops and awaits completion.
@@ -377,18 +385,18 @@ pub fn spawn_supervisor(deps: SupervisorDeps) -> Result<SupervisorHandle, Connec
         deps.tick_interval,
     )));
 
-    // 2. AirGradient Cloud Backfill Task (fault-isolated!)
-    if deps.initial_config.source.cloud_backfill.enabled {
-        tasks.push(tokio::spawn(run_cloud_backfill_loop(
-            Arc::clone(&deps.initial_config),
-            Arc::clone(&deps.reader),
-            Arc::clone(&deps.writer),
-            Arc::clone(&deps.clock),
-            Arc::clone(&cloud_tracker),
-            cancel.child_token(),
-            deps.sandbox_mode,
-        )));
-    }
+    // 2. AirGradient Cloud Backfill Task (fault-isolated; always supervised so `bind-cloud` /
+    //    `enabled` toggles and credential rebinds hot-apply without a daemon restart)
+    tasks.push(tokio::spawn(run_cloud_backfill_loop(
+        Arc::clone(&deps.initial_config),
+        Arc::clone(&deps.reader),
+        Arc::clone(&deps.writer),
+        Arc::clone(&deps.clock),
+        Arc::clone(&cloud_tracker),
+        cfg_rx.clone(),
+        cancel.child_token(),
+        deps.sandbox_mode,
+    )));
 
     // 3. Bed Microenvironment Task (fault-isolated!)
     #[cfg(feature = "eight-sleep")]
@@ -400,7 +408,7 @@ pub fn spawn_supervisor(deps: SupervisorDeps) -> Result<SupervisorHandle, Connec
         Arc::clone(&deps.initial_config),
         Arc::clone(&deps.writer),
         Arc::clone(&deps.clock),
-        cfg_rx,
+        cfg_rx.clone(),
         bed_persister,
         cancel.child_token(),
         deps.sandbox_mode,
@@ -410,6 +418,7 @@ pub fn spawn_supervisor(deps: SupervisorDeps) -> Result<SupervisorHandle, Connec
     Ok(SupervisorHandle {
         cancel,
         cloud_tracker,
+        cfg_rx,
         tasks,
     })
 }
@@ -432,6 +441,16 @@ async fn run_config_watcher_loop(
     }
 }
 
+fn mqtt_binding_changed(old_cfg: &NodeConfig, new_cfg: &NodeConfig) -> bool {
+    old_cfg.source.binding_revision != new_cfg.source.binding_revision
+        || old_cfg.source.mqtt_mode != new_cfg.source.mqtt_mode
+        || old_cfg.source.mqtt_listen_host != new_cfg.source.mqtt_listen_host
+        || old_cfg.source.mqtt_listen_port != new_cfg.source.mqtt_listen_port
+        || old_cfg.source.mqtt_broker_url != new_cfg.source.mqtt_broker_url
+        || old_cfg.source.mqtt_expected_sensor_id != new_cfg.source.mqtt_expected_sensor_id
+        || old_cfg.source.mqtt_username != new_cfg.source.mqtt_username
+}
+
 async fn run_primary_ag_loop(
     mut cfg: Arc<NodeConfig>,
     writer: Arc<dyn LedgerWriter>,
@@ -441,113 +460,155 @@ async fn run_primary_ag_loop(
     cancel: CancellationToken,
     tick_interval: Duration,
 ) {
-    let policy =
-        BackoffPolicy::standard(u64::from(cfg.poll_interval_s), u64::from(cfg.max_backoff_s));
     let mut state = step_source_lifecycle(
         SourceLifecycleState::Unregistered,
         SourceEvent::RegisteredActive {
             revision: cfg.source.binding_revision,
         },
-        policy,
+        BackoffPolicy::standard(u64::from(cfg.poll_interval_s), u64::from(cfg.max_backoff_s)),
     );
 
-    // If configured in LIVE MQTT mode, run the dedicated MQTT supervisor loop
-    if cfg.source.mode == SourceOperatingMode::Live
-        && cfg.source.protocol == SouthboundProtocol::Mqtt
-    {
-        run_supervised_mqtt_session(cfg, writer, clock, cfg_rx, cloud_tracker, cancel).await;
-        return;
-    }
-
-    let Ok(http_client) =
-        build_lan_readonly_http_client(Duration::from_secs(u64::from(cfg.timeout_s)))
-    else {
-        return;
-    };
-
-    loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-        if cfg_rx.has_changed().unwrap_or(false) {
-            let new_cfg = Arc::clone(&cfg_rx.borrow_and_update());
-            let new_rev = new_cfg.source.binding_revision;
-            let prev_status = lifecycle_db_status(&state);
+    while !cancel.is_cancelled() {
+        if cfg.source.mode == SourceOperatingMode::Live
+            && cfg.source.protocol == SouthboundProtocol::Mqtt
+        {
+            run_supervised_mqtt_session(
+                &mut cfg,
+                &writer,
+                &clock,
+                &mut cfg_rx,
+                &cloud_tracker,
+                &cancel,
+            )
+            .await;
+            let policy = BackoffPolicy::standard(
+                u64::from(cfg.poll_interval_s),
+                u64::from(cfg.max_backoff_s),
+            );
             state = step_source_lifecycle(
                 state,
                 SourceEvent::ConfigRebound {
-                    new_revision: new_rev,
+                    new_revision: cfg.source.binding_revision,
                     active_mode: true,
                 },
                 policy,
             );
-            let next_status = lifecycle_db_status(&state);
-            if prev_status != next_status {
-                if let Some(st) = next_status {
-                    let _ =
-                        writer.set_source_status(&new_cfg.source.source_id, st, clock.now_utc());
+            continue;
+        }
+
+        let Ok(http_client) =
+            build_lan_readonly_http_client(Duration::from_secs(u64::from(cfg.timeout_s)))
+        else {
+            return;
+        };
+
+        loop {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let policy = BackoffPolicy::standard(
+                u64::from(cfg.poll_interval_s),
+                u64::from(cfg.max_backoff_s),
+            );
+            if cfg_rx.has_changed().unwrap_or(false) {
+                let new_cfg = Arc::clone(&cfg_rx.borrow_and_update());
+                let new_rev = new_cfg.source.binding_revision;
+                let prev_status = lifecycle_db_status(&state);
+                state = step_source_lifecycle(
+                    state,
+                    SourceEvent::ConfigRebound {
+                        new_revision: new_rev,
+                        active_mode: true,
+                    },
+                    policy,
+                );
+                let next_status = lifecycle_db_status(&state);
+                if prev_status != next_status {
+                    if let Some(st) = next_status {
+                        let _ = writer.set_source_status(
+                            &new_cfg.source.source_id,
+                            st,
+                            clock.now_utc(),
+                        );
+                    }
+                }
+                let switched_to_mqtt = new_cfg.source.mode == SourceOperatingMode::Live
+                    && new_cfg.source.protocol == SouthboundProtocol::Mqtt;
+                let timeout_changed = new_cfg.timeout_s != cfg.timeout_s;
+                cfg = new_cfg;
+                if switched_to_mqtt || timeout_changed {
+                    break;
                 }
             }
-            cfg = new_cfg;
-        }
 
-        let now = clock.now_utc();
-        if is_poll_due(&state, now) {
-            let evt = match cfg.source.mode {
-                SourceOperatingMode::Synthetic => {
-                    match ingest_synthetic_ag_once(&cfg, &*writer, &*clock, SyntheticCase::Observed)
-                    {
-                        Ok(_) => SourceEvent::IngestSucceeded {
-                            at: clock.now_utc(),
-                        },
-                        Err(_) => SourceEvent::IngestFailed {
-                            at: clock.now_utc(),
-                            action: FailureAction::TransientBackoff,
-                        },
-                    }
-                }
-                SourceOperatingMode::Live => {
-                    match poll_ag_local_http_once(&http_client, &cfg, &*writer, &*clock).await {
-                        Ok(res) if res.outcome == "OK" => SourceEvent::IngestSucceeded {
-                            at: clock.now_utc(),
-                        },
-                        Ok(res) => {
-                            let action = match res.http_status {
-                                Some(code) => classify_http_status(code, false, false, None),
-                                None => FailureAction::TransientBackoff,
-                            };
-                            SourceEvent::IngestFailed {
+            let now = clock.now_utc();
+            if is_poll_due(&state, now) {
+                let evt = match cfg.source.mode {
+                    SourceOperatingMode::Synthetic => {
+                        match ingest_synthetic_ag_once(
+                            &cfg,
+                            &*writer,
+                            &*clock,
+                            SyntheticCase::Observed,
+                        ) {
+                            Ok(_) => SourceEvent::IngestSucceeded {
                                 at: clock.now_utc(),
-                                action,
-                            }
+                            },
+                            Err(_) => SourceEvent::IngestFailed {
+                                at: clock.now_utc(),
+                                action: FailureAction::TransientBackoff,
+                            },
                         }
-                        Err(e) => SourceEvent::IngestFailed {
-                            at: clock.now_utc(),
-                            action: e.failure_action(),
-                        },
                     }
-                }
-            };
-            state = step_source_lifecycle(state, evt, policy);
-        }
+                    SourceOperatingMode::Live => {
+                        match poll_ag_local_http_once(&http_client, &cfg, &*writer, &*clock).await {
+                            Ok(res) if res.outcome == "OK" => SourceEvent::IngestSucceeded {
+                                at: clock.now_utc(),
+                            },
+                            Ok(res) => {
+                                let action = match res.http_status {
+                                    Some(code) => classify_http_status(code, false, false, None),
+                                    None => FailureAction::TransientBackoff,
+                                };
+                                SourceEvent::IngestFailed {
+                                    at: clock.now_utc(),
+                                    action,
+                                }
+                            }
+                            Err(e) => SourceEvent::IngestFailed {
+                                at: clock.now_utc(),
+                                action: e.failure_action(),
+                            },
+                        }
+                    }
+                };
+                state = step_source_lifecycle(state, evt, policy);
+            }
 
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            () = sleep(tick_interval) => {}
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = sleep(tick_interval) => {}
+            }
         }
     }
 }
 
 async fn run_supervised_mqtt_session(
-    mut cfg: Arc<NodeConfig>,
-    writer: Arc<dyn LedgerWriter>,
-    clock: Arc<dyn Clock>,
-    mut cfg_rx: watch::Receiver<Arc<NodeConfig>>,
-    cloud_tracker: Arc<CloudSyncTracker>,
-    cancel: CancellationToken,
+    cfg: &mut Arc<NodeConfig>,
+    writer: &Arc<dyn LedgerWriter>,
+    clock: &Arc<dyn Clock>,
+    cfg_rx: &mut watch::Receiver<Arc<NodeConfig>>,
+    cloud_tracker: &Arc<CloudSyncTracker>,
+    cancel: &CancellationToken,
 ) {
     let mut backoff_s = 2_u64;
     while !cancel.is_cancelled() {
+        if cfg.source.mode != SourceOperatingMode::Live
+            || cfg.source.protocol != SouthboundProtocol::Mqtt
+        {
+            return;
+        }
+
         let dedup = Arc::new(MqttDeduplicator::new(
             cfg.source.mqtt_dedup_window_s.get(),
             120.0,
@@ -558,9 +619,9 @@ async fn run_supervised_mqtt_session(
 
         let started = match cfg.source.mqtt_mode {
             MqttReceiveMode::Listen => start_mqtt_readonly_listener(
-                Arc::clone(&cfg),
-                Arc::clone(&writer),
-                Arc::clone(&clock),
+                Arc::clone(cfg),
+                Arc::clone(writer),
+                Arc::clone(clock),
                 dedup,
                 session_cancel.clone(),
                 MqttListenerOptions {
@@ -571,9 +632,9 @@ async fn run_supervised_mqtt_session(
             .await
             .map(|h| (Some(h), None)),
             MqttReceiveMode::Subscribe => start_mqtt_readonly_subscriber(
-                Arc::clone(&cfg),
-                Arc::clone(&writer),
-                Arc::clone(&clock),
+                Arc::clone(cfg),
+                Arc::clone(writer),
+                Arc::clone(clock),
                 dedup,
                 session_cancel.clone(),
                 MqttSubscriberOptions {
@@ -593,8 +654,8 @@ async fn run_supervised_mqtt_session(
                 tracing::warn!(error = %e, backoff_s, "MQTT receiver start failed; backing off");
                 let now = clock.now_utc();
                 let _ = record_mqtt_attempt(
-                    &*writer,
-                    &cfg,
+                    &**writer,
+                    cfg,
                     MQTT_DISCONNECTED,
                     now,
                     None,
@@ -603,6 +664,13 @@ async fn run_supervised_mqtt_session(
                 );
                 tokio::select! {
                     () = cancel.cancelled() => break,
+                    res = cfg_rx.changed() => {
+                        if res.is_ok() {
+                            *cfg = Arc::clone(&cfg_rx.borrow_and_update());
+                            backoff_s = 2;
+                        }
+                        continue;
+                    }
                     () = sleep(Duration::from_secs(backoff_s)) => {}
                 }
                 backoff_s = (backoff_s * 2).min(u64::from(cfg.max_backoff_s));
@@ -613,6 +681,7 @@ async fn run_supervised_mqtt_session(
         let inactivity_dur = Duration::from_secs(u64::from(cfg.source.mqtt_inactivity_s));
         let mut last_ok_ts: Option<ctds_types::UtcTimestamp> = None;
         let mut auth_paused = false;
+        let mut exit_mqtt_mode = false;
 
         loop {
             if auth_paused {
@@ -624,27 +693,60 @@ async fn run_supervised_mqtt_session(
                             break;
                         }
                         let new_cfg = Arc::clone(&cfg_rx.borrow_and_update());
-                        if new_cfg.source.binding_revision > cfg.source.binding_revision {
+                        let switched_out = new_cfg.source.mode != SourceOperatingMode::Live
+                            || new_cfg.source.protocol != SouthboundProtocol::Mqtt;
+                        if switched_out || new_cfg.source.binding_revision > cfg.source.binding_revision {
                             let _ = writer.set_source_status(
                                 &new_cfg.source.source_id,
                                 SourceDbStatus::Active,
                                 clock.now_utc(),
                             );
-                            cfg = new_cfg;
-                            break; // Restart receiver with rebound credentials!
+                            *cfg = new_cfg;
+                            exit_mqtt_mode = switched_out;
+                            break; // Restart receiver (or exit to HTTP/Synthetic) with rebound credentials!
                         }
                     }
                 }
                 continue;
             }
 
+            enum MqttWaitEvent {
+                Cancelled,
+                ConfigChanged,
+                Outcome(Option<MqttOutcomeNotice>),
+                InactivityTimeout,
+            }
+
             let evt = tokio::select! {
-                () = cancel.cancelled() => break,
-                res = timeout(inactivity_dur, rx.recv()) => res,
+                () = cancel.cancelled() => MqttWaitEvent::Cancelled,
+                res = cfg_rx.changed() => {
+                    if res.is_ok() {
+                        MqttWaitEvent::ConfigChanged
+                    } else {
+                        MqttWaitEvent::Cancelled
+                    }
+                }
+                res = timeout(inactivity_dur, rx.recv()) => match res {
+                    Ok(opt) => MqttWaitEvent::Outcome(opt),
+                    Err(_) => MqttWaitEvent::InactivityTimeout,
+                },
             };
 
             match evt {
-                Ok(Some(notice)) => {
+                MqttWaitEvent::Cancelled => break,
+                MqttWaitEvent::ConfigChanged => {
+                    let new_cfg = Arc::clone(&cfg_rx.borrow_and_update());
+                    let switched_out = new_cfg.source.mode != SourceOperatingMode::Live
+                        || new_cfg.source.protocol != SouthboundProtocol::Mqtt;
+                    let needs_rebind = switched_out || mqtt_binding_changed(cfg, &new_cfg);
+                    *cfg = new_cfg;
+                    if needs_rebind {
+                        exit_mqtt_mode = switched_out;
+                        session_cancel.cancel();
+                        break;
+                    }
+                }
+                MqttWaitEvent::Outcome(Some(notice)) => {
                     if matches!(notice.outcome, MQTT_OK | MQTT_DUPLICATE) {
                         if let Some(prev) = last_ok_ts {
                             if notice.at.signed_secs_since(prev) >= GAP_HEAL_THRESHOLD_SECS {
@@ -657,13 +759,13 @@ async fn run_supervised_mqtt_session(
                         session_cancel.cancel();
                     }
                 }
-                Ok(None) => break,
-                Err(_) => {
+                MqttWaitEvent::Outcome(None) => break,
+                MqttWaitEvent::InactivityTimeout => {
                     // Inactivity timeout: record honest MQTT_DISCONNECTED attempt
                     let now = clock.now_utc();
                     let _ = record_mqtt_attempt(
-                        &*writer,
-                        &cfg,
+                        &**writer,
+                        cfg,
                         MQTT_DISCONNECTED,
                         now,
                         None,
@@ -680,45 +782,65 @@ async fn run_supervised_mqtt_session(
         if let Some(s) = sub_opt {
             s.stop().await;
         }
+        if exit_mqtt_mode {
+            return;
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_cloud_backfill_loop(
-    cfg: Arc<NodeConfig>,
+    mut cfg: Arc<NodeConfig>,
     reader: Arc<dyn ReadOnlyStore>,
     writer: Arc<dyn LedgerWriter>,
     clock: Arc<dyn Clock>,
     tracker: Arc<CloudSyncTracker>,
+    mut cfg_rx: watch::Receiver<Arc<NodeConfig>>,
     cancel: CancellationToken,
     sandbox_mode: bool,
 ) {
-    let (Some(loc_id), Some(api_tok)) = (
-        cfg.source.cloud_backfill.location_id,
-        cfg.source.cloud_backfill.api_token.as_ref(),
-    ) else {
-        return;
-    };
-    let Ok(http) = build_external_https_client(
-        Duration::from_secs(u64::from(cfg.timeout_s).saturating_mul(2).max(10)),
-        sandbox_mode,
-    ) else {
-        return;
-    };
-    let Ok(client) = AirGradientCloudClient::new(
-        http,
-        cfg.source.cloud_backfill.api_base_url.clone(),
-        loc_id,
-        api_tok.clone(),
-        sandbox_mode,
-    ) else {
-        return;
-    };
-
-    let gap_interval =
-        Duration::from_secs(u64::from(cfg.source.cloud_backfill.gap_check_interval_s));
     let mut backoff_s = 30_u64;
 
     while !cancel.is_cancelled() {
+        if cfg_rx.has_changed().unwrap_or(false) {
+            cfg = Arc::clone(&cfg_rx.borrow_and_update());
+        }
+
+        let (true, Some(loc_id), Some(api_tok)) = (
+            cfg.source.cloud_backfill.enabled,
+            cfg.source.cloud_backfill.location_id,
+            cfg.source.cloud_backfill.api_token.as_ref(),
+        ) else {
+            tracker.update_from_store(false, "DISABLED", None, &*reader);
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                res = cfg_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    cfg = Arc::clone(&cfg_rx.borrow_and_update());
+                    backoff_s = 30;
+                }
+            }
+            continue;
+        };
+
+        let Ok(http) = build_external_https_client(
+            Duration::from_secs(u64::from(cfg.timeout_s).saturating_mul(2).max(10)),
+            sandbox_mode,
+        ) else {
+            return;
+        };
+        let Ok(client) = AirGradientCloudClient::new(
+            http,
+            cfg.source.cloud_backfill.api_base_url.clone(),
+            loc_id,
+            api_tok.clone(),
+            sandbox_mode,
+        ) else {
+            return;
+        };
+
         tracker.update_from_store(true, "SYNCING", None, &*reader);
         let res = sync_cloud_backfill_once(
             &*reader,
@@ -731,6 +853,9 @@ async fn run_cloud_backfill_loop(
             None,
         )
         .await;
+
+        let gap_interval =
+            Duration::from_secs(u64::from(cfg.source.cloud_backfill.gap_check_interval_s));
 
         let wait_dur = match res {
             Ok(summary) => {
@@ -745,9 +870,28 @@ async fn run_cloud_backfill_loop(
                     Some("CLOUD_AUTH_REJECTED".to_owned()),
                     &*reader,
                 );
-                // Pause cloud worker until shutdown without affecting local MQTT/HTTP!
-                cancel.cancelled().await;
-                break;
+                let paused_rev = cfg.source.binding_revision;
+                // Wait quietly while AUTH_PAUSED without affecting local MQTT/HTTP, and auto-resume
+                // if operator runs `ctds bind-cloud` (incrementing `source.binding_revision`).
+                loop {
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        res = cfg_rx.changed() => {
+                            if res.is_err() {
+                                return;
+                            }
+                            let new_cfg = Arc::clone(&cfg_rx.borrow_and_update());
+                            if !new_cfg.source.cloud_backfill.enabled
+                                || new_cfg.source.binding_revision > paused_rev
+                            {
+                                cfg = new_cfg;
+                                backoff_s = 30;
+                                break;
+                            }
+                        }
+                    }
+                }
+                continue;
             }
             Err(ConnectorError::RateLimited { retry_after }) => {
                 let cool = retry_after
@@ -772,6 +916,11 @@ async fn run_cloud_backfill_loop(
         tokio::select! {
             () = cancel.cancelled() => break,
             () = tracker.notified() => {}
+            res = cfg_rx.changed() => {
+                if res.is_ok() {
+                    cfg = Arc::clone(&cfg_rx.borrow_and_update());
+                }
+            }
             () = sleep(wait_dur) => {}
         }
     }

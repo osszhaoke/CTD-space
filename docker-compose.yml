@@ -2,7 +2,8 @@ services:
   starmap-room-display:
     build:
       context: .
-      dockerfile: Dockerfile
+      # 默认构建零 Python 依赖的原生 Rust 单文件镜像（如需旧版 Python 镜像可改为 Dockerfile）
+      dockerfile: Dockerfile.rust
     image: starmap-display:latest
     container_name: starmap-display
     restart: unless-stopped

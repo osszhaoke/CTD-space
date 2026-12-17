@@ -20,6 +20,7 @@ pub mod error;
 pub mod ports;
 pub mod projection;
 pub mod service;
+pub mod shared_config;
 pub mod timeline;
 
 pub use config_model::{
@@ -49,6 +50,7 @@ pub use projection::{
     CARD_TREND_WINDOW_SECS, HISTORY_MAX_HOURS, SERIES_FETCH_LIMIT,
 };
 pub use service::CoreQueryService;
+pub use shared_config::SharedNodeConfig;
 pub use timeline::{
     build_hourly_timeline, nearest_within_tolerance, TimelineCellDto, TimelineDto, TimelineNodeDto,
     TIMELINE_TOLERANCE_SECS,

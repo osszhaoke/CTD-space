@@ -11,7 +11,9 @@ use anyhow::{anyhow, Context, Result};
 use ctds_connectors::{
     register_configured_sources, spawn_supervisor, CloudSyncTracker, ConfigReloader, SupervisorDeps,
 };
-use ctds_core::{Clock, CloudSyncStatusProvider, CoreError, CoreQueryService, NodeConfig};
+use ctds_core::{
+    Clock, CloudSyncStatusProvider, CoreError, CoreQueryService, NodeConfig, SharedNodeConfig,
+};
 use ctds_governance::{HttpAccessPolicy, IpCidr};
 use ctds_http::{spawn_http_server, HttpAppState, StaticAssetSource};
 use ctds_ledger::{Ed25519MemorySigner, EvidenceSigner};
@@ -353,9 +355,11 @@ pub async fn run_serve_foreground(
     let clock: Arc<dyn Clock> = Arc::new(SystemUtcClock);
 
     let cfg_arc = Arc::new(cfg);
+    let shared_cfg = SharedNodeConfig::from_arc(Arc::clone(&cfg_arc));
     register_configured_sources(&cfg_arc, &writer_handle, &*clock)
         .context("failed to register configured sources")?;
 
+    let mut cfg_sync_task: Option<tokio::task::JoinHandle<()>> = None;
     let (supervisor_opt, cloud_provider): (
         Option<ctds_connectors::SupervisorHandle>,
         Option<Arc<dyn CloudSyncStatusProvider>>,
@@ -389,6 +393,14 @@ pub async fn run_serve_foreground(
         })
         .context("failed to spawn background multi-source supervisor")?;
         let tracker = sup.cloud_tracker();
+        let mut cfg_rx = sup.config_updates();
+        let shared_for_task = shared_cfg.clone();
+        cfg_sync_task = Some(tokio::spawn(async move {
+            while cfg_rx.changed().await.is_ok() {
+                let next = Arc::clone(&cfg_rx.borrow_and_update());
+                shared_for_task.replace(next);
+            }
+        }));
         (Some(sup), Some(tracker))
     };
 
@@ -401,9 +413,9 @@ pub async fn run_serve_foreground(
     let mode_str = cfg_arc.source.mode.provenance().as_sql_str();
     let listen_port = cfg_arc.listen_port;
 
-    let query_service = Arc::new(CoreQueryService::new(
+    let query_service = Arc::new(CoreQueryService::with_shared_config(
         Arc::clone(&reader_pool),
-        (*cfg_arc).clone(),
+        shared_cfg,
         Arc::clone(&clock),
         cloud_provider,
     ));
@@ -443,6 +455,9 @@ pub async fn run_serve_foreground(
     http_srv.shutdown().await;
     if let Some(sup) = supervisor_opt {
         sup.shutdown().await;
+    }
+    if let Some(sync_jh) = cfg_sync_task {
+        let _ = sync_jh.await;
     }
     drop(reader_pool);
     writer_handle.shutdown();

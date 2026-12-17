@@ -51,6 +51,18 @@ pub fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Result<Re
     Ok(resp)
 }
 
+/// Offloads synchronous domain/storage operations onto Tokio's dedicated blocking threadpool so
+/// async HTTP/MQTT worker threads never stall on SQLite page reads or `fsync` writes.
+async fn run_blocking_http<T, F>(op: F) -> Result<T, HttpError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, HttpError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(op).await.map_err(|e| {
+        HttpError::Core(CoreError::Storage(format!("blocking task join error: {e}")))
+    })?
+}
+
 /// `GET /healthz` — process liveness endpoint.
 ///
 /// # Errors
@@ -71,7 +83,8 @@ pub async fn get_readyz(
     ExtractReadCap(cap): ExtractReadCap,
     State(state): State<HttpAppState>,
 ) -> Result<Response, HttpError> {
-    let dto = state.query.readiness(&cap)?;
+    let query = std::sync::Arc::clone(&state.query);
+    let dto = run_blocking_http(move || Ok(query.readiness(&cap)?)).await?;
     let status = if dto.ready {
         StatusCode::OK
     } else {
@@ -101,7 +114,8 @@ pub async fn get_room_display(
     State(state): State<HttpAppState>,
     Path(room_id): Path<String>,
 ) -> Result<Response, HttpError> {
-    let dto = state.query.room_display(&cap, &room_id)?;
+    let query = std::sync::Arc::clone(&state.query);
+    let dto = run_blocking_http(move || Ok(query.room_display(&cap, &room_id)?)).await?;
     json_response(StatusCode::OK, &dto)
 }
 
@@ -115,7 +129,8 @@ pub async fn get_room_series(
     Path(room_id): Path<String>,
     RawQuery(raw_query): RawQuery,
 ) -> Result<Response, HttpError> {
-    if room_id != state.room_id.as_str() {
+    let active_room = state.query.rooms(&cap).room_id;
+    if room_id != active_room.as_str() {
         return Err(HttpError::RoomNotFound);
     }
     let pairs = parse_query_pairs(raw_query.as_deref());
@@ -130,14 +145,12 @@ pub async fn get_room_series(
         SeriesWindowSelector::Hours(hours)
     };
 
-    let dto = state.query.metric_series(
-        &cap,
-        &room_id,
-        SeriesQuery {
-            metric_raw,
-            selector,
-        },
-    )?;
+    let query = std::sync::Arc::clone(&state.query);
+    let sq = SeriesQuery {
+        metric_raw,
+        selector,
+    };
+    let dto = run_blocking_http(move || Ok(query.metric_series(&cap, &room_id, sq)?)).await?;
     json_response(StatusCode::OK, &dto)
 }
 
@@ -151,13 +164,15 @@ pub async fn get_room_timeline(
     Path(room_id): Path<String>,
     RawQuery(raw_query): RawQuery,
 ) -> Result<Response, HttpError> {
-    if room_id != state.room_id.as_str() {
+    let active_room = state.query.rooms(&cap).room_id;
+    if room_id != active_room.as_str() {
         return Err(HttpError::RoomNotFound);
     }
     let pairs = parse_query_pairs(raw_query.as_deref());
     let hours_raw = first_query_value(&pairs, "hours").unwrap_or("24");
     let hours = parse_hours_strict(hours_raw)?;
-    let dto = state.query.room_timeline(&cap, &room_id, hours)?;
+    let query = std::sync::Arc::clone(&state.query);
+    let dto = run_blocking_http(move || Ok(query.room_timeline(&cap, &room_id, hours)?)).await?;
     json_response(StatusCode::OK, &dto)
 }
 
@@ -169,7 +184,8 @@ pub async fn get_capabilities(
     ExtractReadCap(cap): ExtractReadCap,
     State(state): State<HttpAppState>,
 ) -> Result<Response, HttpError> {
-    let dto = state.query.capabilities(&cap)?;
+    let query = std::sync::Arc::clone(&state.query);
+    let dto = run_blocking_http(move || Ok(query.capabilities(&cap)?)).await?;
     json_response(StatusCode::OK, &dto)
 }
 
@@ -181,7 +197,8 @@ pub async fn get_admin_display_fields(
     ExtractReadCap(cap): ExtractReadCap,
     State(state): State<HttpAppState>,
 ) -> Result<Response, HttpError> {
-    let dto = state.query.admin_display_fields(&cap)?;
+    let query = std::sync::Arc::clone(&state.query);
+    let dto = run_blocking_http(move || Ok(query.admin_display_fields(&cap)?)).await?;
     json_response(StatusCode::OK, &dto)
 }
 
@@ -214,19 +231,20 @@ pub async fn patch_admin_display_fields(
 
     let settings = parse_and_validate_display_patch(&raw_bytes)?;
     let now = state.clock.now_utc();
-    let new_rev =
-        state
-            .admin_writer
-            .save_display_settings(&admin_cap, &state.room_id, settings, now)?;
-    let refreshed = state
-        .query
-        .admin_display_fields(&ReadAccessCap::local_in_process())?;
-
-    let resp_dto = AdminDisplayFieldsDto {
-        room_id: None,
-        config_revision: new_rev,
-        fields: refreshed.fields,
-    };
+    let admin_writer = std::sync::Arc::clone(&state.admin_writer);
+    let query = std::sync::Arc::clone(&state.query);
+    let resp_dto = run_blocking_http(move || {
+        let active_room = query.rooms(&ReadAccessCap::local_in_process()).room_id;
+        let new_rev =
+            admin_writer.save_display_settings(&admin_cap, &active_room, settings, now)?;
+        let refreshed = query.admin_display_fields(&ReadAccessCap::local_in_process())?;
+        Ok(AdminDisplayFieldsDto {
+            room_id: None,
+            config_revision: new_rev,
+            fields: refreshed.fields,
+        })
+    })
+    .await?;
     json_response(StatusCode::OK, &resp_dto)
 }
 
@@ -240,12 +258,13 @@ pub async fn get_environment_window(
     RawQuery(raw_query): RawQuery,
 ) -> Result<Response, HttpError> {
     let pairs = parse_query_pairs(raw_query.as_deref());
-    let query = EnvWindowQuery {
+    let env_query = EnvWindowQuery {
         source_id: first_query_value(&pairs, "source_id").map(str::to_owned),
         start_at: first_query_value(&pairs, "start_at").map(str::to_owned),
         end_at: first_query_value(&pairs, "end_at").map(str::to_owned),
     };
-    let dto = state.query.environment_window(&cap, query)?;
+    let query = std::sync::Arc::clone(&state.query);
+    let dto = run_blocking_http(move || Ok(query.environment_window(&cap, env_query)?)).await?;
     json_response(StatusCode::OK, &dto)
 }
 
