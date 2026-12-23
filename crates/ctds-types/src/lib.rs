@@ -313,6 +313,14 @@ mod tests {
         assert!(!is_official_8slp_https_url(
             "https://user:pass@auth-api.8slp.net/v1"
         ));
+        // Red-team WHATWG backslash & percent-encoded host confusion vectors MUST fail
+        assert!(!is_official_8slp_https_url(
+            "https://attacker.example\\.8slp.net/v1/tokens"
+        ));
+        assert!(!is_official_8slp_https_url(
+            "https://attacker.example%2f.8slp.net/v1"
+        ));
+        assert!(!is_official_8slp_https_url("https://8slp.net./v1"));
 
         assert!(is_allowed_ag_cloud_base_url(
             "https://api.airgradient.com",
@@ -324,6 +332,10 @@ mod tests {
         ));
         assert!(is_allowed_ag_cloud_base_url("http://127.0.0.1:9000", true));
         assert!(!is_allowed_ag_cloud_base_url(
+            "http://127.0.0.1:9000\\evil",
+            true
+        ));
+        assert!(!is_allowed_ag_cloud_base_url(
             "https://evil.example.com",
             true
         ));
@@ -333,12 +345,20 @@ mod tests {
             "http://192.168.1.55/measures/current"
         );
         assert_eq!(
+            validate_ag_local_http_base_url("http://192.0.2.10")?,
+            "http://192.0.2.10/measures/current"
+        );
+        assert_eq!(
             validate_ag_local_http_base_url("http://airgradient_84fce6.local:80/")?,
             "http://airgradient_84fce6.local:80/measures/current"
         );
         assert!(validate_ag_local_http_base_url("https://192.168.1.55").is_err());
         assert!(validate_ag_local_http_base_url("http://user:pw@192.168.1.55").is_err());
         assert!(validate_ag_local_http_base_url("http://192.168.1.55/admin").is_err());
+        assert!(validate_ag_local_http_base_url("http://192.168.1.55\\admin").is_err());
+        assert!(validate_ag_local_http_base_url("http://169.254.169.254").is_err());
+        assert!(validate_ag_local_http_base_url("http://8.8.8.8").is_err());
+        assert!(validate_ag_local_http_base_url("http://evil.example.com").is_err());
         assert!(validate_ag_local_http_base_url("http://192.168.1.55?x=1").is_err());
         Ok(())
     }

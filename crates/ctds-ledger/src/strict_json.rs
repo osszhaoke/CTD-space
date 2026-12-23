@@ -52,13 +52,15 @@ pub fn parse_strict_json_with_depth(
         depth: 0,
         max_depth,
     };
-    let val = seed.deserialize(&mut de).map_err(classify_serde_error)?;
-    de.end().map_err(classify_serde_error)?;
+    let val = seed
+        .deserialize(&mut de)
+        .map_err(|e| classify_serde_error(e, max_depth))?;
+    de.end().map_err(|e| classify_serde_error(e, max_depth))?;
     ensure_all_numbers_finite(&val)?;
     Ok(val)
 }
 
-fn classify_serde_error(err: serde_json::Error) -> LedgerError {
+fn classify_serde_error(err: serde_json::Error, max_depth: usize) -> LedgerError {
     let msg = err.to_string();
     if let Some(pos) = msg.find(DUPLICATE_KEY_PREFIX) {
         let after = msg.get(pos + DUPLICATE_KEY_PREFIX.len()..).unwrap_or("");
@@ -66,9 +68,7 @@ fn classify_serde_error(err: serde_json::Error) -> LedgerError {
         return LedgerError::DuplicateJsonKey { key };
     }
     if msg.contains(DEPTH_EXCEEDED_MARKER) {
-        return LedgerError::NestingTooDeep {
-            max_depth: DEFAULT_MAX_JSON_DEPTH,
-        };
+        return LedgerError::NestingTooDeep { max_depth };
     }
     LedgerError::InvalidJson(msg)
 }

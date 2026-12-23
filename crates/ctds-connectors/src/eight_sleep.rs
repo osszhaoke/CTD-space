@@ -648,6 +648,25 @@ pub mod live {
                             reason: "bed microenvironment endpoints must use https://*.8slp.net",
                         });
                     }
+                    let parsed =
+                        reqwest::Url::parse(url).map_err(|_| ConnectorError::InvalidConfig {
+                            reason: "bed microenvironment endpoint failed URL parsing",
+                        })?;
+                    let host_ok = parsed.host_str().is_some_and(|h| {
+                        h.eq_ignore_ascii_case("8slp.net")
+                            || h.to_ascii_lowercase().ends_with(".8slp.net")
+                    });
+                    if parsed.scheme() != "https"
+                        || !parsed.username().is_empty()
+                        || parsed.password().is_some()
+                        || parsed.port().is_some()
+                        || !host_ok
+                        || parsed.as_str().contains('\\')
+                    {
+                        return Err(ConnectorError::InvalidConfig {
+                            reason: "bed microenvironment endpoints must strictly target https://*.8slp.net",
+                        });
+                    }
                 }
             }
 

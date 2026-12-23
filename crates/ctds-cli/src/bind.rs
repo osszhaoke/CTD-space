@@ -4,7 +4,8 @@
 //! prompts (`rpassword`) or `stdin` pipes (never CLI flags!) and persisted exclusively via
 //! born-`0600` atomic writes (`ctds_storage::save_config_json_atomic`).
 
-use std::io::{self, BufRead, Read, Write};
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,14 +19,15 @@ use ctds_connectors::{
 use ctds_core::{Clock, CloudSyncStatusProvider, ReadOnlyStore, SouthboundProtocol};
 use ctds_storage::{
     default_config_template_json, enforce_and_verify_0600, init_default_config_file,
-    load_config_json_from_path, save_config_json_atomic, SqliteReadMode, SqliteReaderPool,
-    SqliteWriterHandle,
+    load_config_json_from_path, update_config_json_locked, zeroize_json_value, SqliteReadMode,
+    SqliteReaderPool, SqliteWriterHandle,
 };
 #[cfg(feature = "eight-sleep")]
 use ctds_types::ALL_BED_MICROENV_METRICS;
 use ctds_types::{CloudApiToken, CloudLocationId, ALL_AG_METRICS};
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::cli::{
     BedModeArg, BindCloudArgs, BindEightSleepArgs, BindMqttArgs, CollectArgs, MqttModeArg,
@@ -59,25 +61,25 @@ pub fn cmd_migrate_config(config_path: &Path) -> Result<i32> {
         println!("{}", json!({"migrated": false, "reason": "FILE_NOT_FOUND"}));
         return Ok(1);
     }
-    let mut doc = load_config_json_from_path(config_path)?;
     let mut migrated = false;
-    if let Some(es_obj) = doc
-        .as_object_mut()
-        .and_then(|r| r.get_mut("eight_sleep"))
-        .and_then(Value::as_object_mut)
-    {
-        if es_obj.get("side").and_then(Value::as_str) != Some("solo") {
-            es_obj.insert("side".to_owned(), Value::String("solo".to_owned()));
-            migrated = true;
+    let mut es_mode = "READY".to_owned();
+    update_config_json_locked(config_path, is_sandbox_mode(), |doc| {
+        if let Some(es_obj) = doc
+            .as_object_mut()
+            .and_then(|r| r.get_mut("eight_sleep"))
+            .and_then(Value::as_object_mut)
+        {
+            if es_obj.get("side").and_then(Value::as_str) != Some("solo") {
+                es_obj.insert("side".to_owned(), Value::String("solo".to_owned()));
+                migrated = true;
+            }
+            if let Some(m) = es_obj.get("mode").and_then(Value::as_str) {
+                es_mode = m.to_owned();
+            }
         }
-    }
-    save_config_json_atomic(config_path, &doc, is_sandbox_mode())?;
+        Ok(())
+    })?;
     enforce_and_verify_0600(config_path)?;
-    let es_mode = doc
-        .get("eight_sleep")
-        .and_then(|e| e.get("mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("READY");
     println!(
         "{}",
         json!({
@@ -96,69 +98,93 @@ pub fn cmd_migrate_config(config_path: &Path) -> Result<i32> {
 /// Returns an error if config validation or SQLite persistence fails.
 pub async fn cmd_auto_bind(config_path: &Path, db_override: Option<&Path>) -> Result<i32> {
     let sandbox = is_sandbox_mode();
-    let mut doc = if config_path.exists() {
-        load_config_json_from_path(config_path)?
-    } else {
-        default_config_template_json()
-    };
-
-    let existing_mode = doc
+    let mut initial_doc = load_or_default_json(config_path)?;
+    let existing_mode = initial_doc
         .get("source")
         .and_then(|s| s.get("mode"))
         .and_then(Value::as_str)
         .unwrap_or("SYNTHETIC")
         .to_owned();
-    let existing_proto = doc
+    let existing_proto = initial_doc
         .get("source")
         .and_then(|s| s.get("protocol"))
         .and_then(Value::as_str)
         .unwrap_or("http")
         .to_owned();
-    let existing_url = doc
+    let existing_url = initial_doc
         .get("source")
         .and_then(|s| s.get("base_url"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    zeroize_json_value(&mut initial_doc);
 
     let mut discovered = false;
     let mut binding_updated = false;
     let mut metrics_count = 0usize;
 
     // Never clobber an active LIVE MQTT binding during HTTP auto-bind (`mqtt_adapter` parity!)
-    if !(existing_mode == "LIVE" && existing_proto == "mqtt") {
-        if let Some(found) = discover_airgradient_explicit_cli(
-            existing_url.as_deref(),
-            None,
-            Duration::from_secs(2),
-            16,
-        )
-        .await?
-        {
-            discovered = true;
-            metrics_count = found.metrics_count;
-            if let Some(src_obj) = doc
-                .as_object_mut()
-                .and_then(|r| r.get_mut("source"))
-                .and_then(Value::as_object_mut)
-            {
-                let prev_rev = src_obj
-                    .get("binding_revision")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1);
-                let url_changed = existing_url.as_deref() != Some(found.base_url.as_str())
-                    || existing_mode != "LIVE";
-                src_obj.insert("mode".to_owned(), Value::String("LIVE".to_owned()));
-                src_obj.insert("protocol".to_owned(), Value::String("http".to_owned()));
-                src_obj.insert("base_url".to_owned(), Value::String(found.base_url));
-                if url_changed {
-                    binding_updated = true;
-                    src_obj.insert("binding_revision".to_owned(), json!(prev_rev + 1));
+    let found_opt = if !(existing_mode == "LIVE" && existing_proto == "mqtt") {
+        discover_airgradient_explicit_cli(existing_url.as_deref(), None, Duration::from_secs(2), 16)
+            .await?
+    } else {
+        None
+    };
+
+    let mut es_mode = "READY".to_owned();
+    update_config_json_locked(config_path, sandbox, |doc| {
+        let cur_mode = doc
+            .get("source")
+            .and_then(|s| s.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("SYNTHETIC")
+            .to_owned();
+        let cur_proto = doc
+            .get("source")
+            .and_then(|s| s.get("protocol"))
+            .and_then(Value::as_str)
+            .unwrap_or("http")
+            .to_owned();
+        let cur_url = doc
+            .get("source")
+            .and_then(|s| s.get("base_url"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        if !(cur_mode == "LIVE" && cur_proto == "mqtt") {
+            if let Some(ref found) = found_opt {
+                discovered = true;
+                metrics_count = found.metrics_count;
+                if let Some(src_obj) = doc
+                    .as_object_mut()
+                    .and_then(|r| r.get_mut("source"))
+                    .and_then(Value::as_object_mut)
+                {
+                    let prev_rev = src_obj
+                        .get("binding_revision")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    let url_changed =
+                        cur_url.as_deref() != Some(found.base_url.as_str()) || cur_mode != "LIVE";
+                    src_obj.insert("mode".to_owned(), Value::String("LIVE".to_owned()));
+                    src_obj.insert("protocol".to_owned(), Value::String("http".to_owned()));
+                    src_obj.insert("base_url".to_owned(), Value::String(found.base_url.clone()));
+                    if url_changed {
+                        binding_updated = true;
+                        src_obj.insert("binding_revision".to_owned(), json!(prev_rev + 1));
+                    }
                 }
             }
         }
-    }
+        if let Some(m) = doc
+            .get("eight_sleep")
+            .and_then(|e| e.get("mode"))
+            .and_then(Value::as_str)
+        {
+            es_mode = m.to_owned();
+        }
+        Ok(())
+    })?;
 
-    save_config_json_atomic(config_path, &doc, sandbox)?;
     let cfg = load_effective_config(config_path, db_override, false)?;
 
     let writer = SqliteWriterHandle::spawn_file(&cfg.db_path, None)?;
@@ -188,11 +214,6 @@ pub async fn cmd_auto_bind(config_path: &Path, db_override: Option<&Path>) -> Re
     drop(reader);
     writer.shutdown();
 
-    let es_mode = doc
-        .get("eight_sleep")
-        .and_then(|e| e.get("mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("READY");
     println!(
         "{}",
         serde_json::to_string(&json!({
@@ -215,7 +236,11 @@ pub async fn cmd_auto_bind(config_path: &Path, db_override: Option<&Path>) -> Re
 /// # Errors
 /// Returns an error if broker/sensor parameters fail validation or `0600` config persistence fails.
 pub fn cmd_bind_mqtt(config_path: &Path, args: &BindMqttArgs) -> Result<i32> {
-    let mut doc = load_or_default_json(config_path)?;
+    if args.mqtt_mode == MqttModeArg::Subscribe && args.broker_url.is_none() {
+        return Err(anyhow!(
+            "--broker-url is required when --mqtt-mode subscribe"
+        ));
+    }
     let password_opt = if args.username.is_some() {
         Some(read_secret_input(
             args.password_stdin,
@@ -225,58 +250,60 @@ pub fn cmd_bind_mqtt(config_path: &Path, args: &BindMqttArgs) -> Result<i32> {
         None
     };
 
-    let src_obj = ensure_child_object(&mut doc, "source")?;
-    let prev_rev = src_obj
-        .get("binding_revision")
-        .and_then(Value::as_u64)
-        .unwrap_or(1);
+    let mut next_rev = 2_u64;
+    update_config_json_locked(config_path, is_sandbox_mode(), |doc| {
+        let src_obj = ensure_child_object_core(doc, "source")?;
+        let prev_rev = src_obj
+            .get("binding_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
 
-    src_obj.insert("mode".to_owned(), Value::String("LIVE".to_owned()));
-    src_obj.insert("protocol".to_owned(), Value::String("mqtt".to_owned()));
-    match args.mqtt_mode {
-        MqttModeArg::Listen => {
-            src_obj.insert("mqtt_mode".to_owned(), Value::String("listen".to_owned()));
-            src_obj.insert(
-                "mqtt_listen_host".to_owned(),
-                Value::String(args.listen_host.clone()),
-            );
-            src_obj.insert("mqtt_listen_port".to_owned(), json!(args.listen_port));
+        src_obj.insert("mode".to_owned(), Value::String("LIVE".to_owned()));
+        src_obj.insert("protocol".to_owned(), Value::String("mqtt".to_owned()));
+        match args.mqtt_mode {
+            MqttModeArg::Listen => {
+                src_obj.insert("mqtt_mode".to_owned(), Value::String("listen".to_owned()));
+                src_obj.insert(
+                    "mqtt_listen_host".to_owned(),
+                    Value::String(args.listen_host.clone()),
+                );
+                src_obj.insert("mqtt_listen_port".to_owned(), json!(args.listen_port));
+            }
+            MqttModeArg::Subscribe => {
+                let url = args.broker_url.as_deref().unwrap_or("");
+                src_obj.insert(
+                    "mqtt_mode".to_owned(),
+                    Value::String("subscribe".to_owned()),
+                );
+                src_obj.insert(
+                    "mqtt_broker_url".to_owned(),
+                    Value::String(url.trim().to_owned()),
+                );
+            }
         }
-        MqttModeArg::Subscribe => {
-            let url = args
-                .broker_url
-                .as_deref()
-                .ok_or_else(|| anyhow!("--broker-url is required when --mqtt-mode subscribe"))?;
+
+        if let Some(ref sid) = args.sensor_id {
             src_obj.insert(
-                "mqtt_mode".to_owned(),
-                Value::String("subscribe".to_owned()),
-            );
-            src_obj.insert(
-                "mqtt_broker_url".to_owned(),
-                Value::String(url.trim().to_owned()),
+                "mqtt_expected_sensor_id".to_owned(),
+                Value::String(sid.trim().to_owned()),
             );
         }
-    }
-
-    if let Some(ref sid) = args.sensor_id {
-        src_obj.insert(
-            "mqtt_expected_sensor_id".to_owned(),
-            Value::String(sid.trim().to_owned()),
-        );
-    }
-    if let Some(ref user) = args.username {
-        src_obj.insert(
-            "mqtt_username".to_owned(),
-            Value::String(user.trim().to_owned()),
-        );
-    }
-    if let Some(pw) = password_opt {
-        src_obj.insert("mqtt_password".to_owned(), Value::String(pw));
-    }
-    let next_rev = prev_rev + 1;
-    src_obj.insert("binding_revision".to_owned(), json!(next_rev));
-
-    save_config_json_atomic(config_path, &doc, is_sandbox_mode())?;
+        if let Some(ref user) = args.username {
+            src_obj.insert(
+                "mqtt_username".to_owned(),
+                Value::String(user.trim().to_owned()),
+            );
+        }
+        if let Some(ref pw) = password_opt {
+            src_obj.insert(
+                "mqtt_password".to_owned(),
+                Value::String(pw.as_str().to_owned()),
+            );
+        }
+        next_rev = prev_rev + 1;
+        src_obj.insert("binding_revision".to_owned(), json!(next_rev));
+        Ok(())
+    })?;
     println!(
         "{}",
         serde_json::to_string(&json!({
@@ -301,7 +328,6 @@ pub fn cmd_bind_mqtt(config_path: &Path, args: &BindMqttArgs) -> Result<i32> {
 /// Returns an error if config validation or `0600` persistence fails.
 pub async fn cmd_bind_cloud(config_path: &Path, args: &BindCloudArgs) -> Result<i32> {
     let sandbox = is_sandbox_mode();
-    let mut doc = load_or_default_json(config_path)?;
 
     if args.check {
         let cfg = load_effective_config(config_path, None, true)?;
@@ -339,9 +365,11 @@ pub async fn cmd_bind_cloud(config_path: &Path, args: &BindCloudArgs) -> Result<
     }
 
     if args.disable_cloud {
-        let src_obj = ensure_child_object(&mut doc, "source")?;
-        src_obj.insert("cloud_backfill_enabled".to_owned(), Value::Bool(false));
-        save_config_json_atomic(config_path, &doc, sandbox)?;
+        update_config_json_locked(config_path, sandbox, |doc| {
+            let src_obj = ensure_child_object_core(doc, "source")?;
+            src_obj.insert("cloud_backfill_enabled".to_owned(), Value::Bool(false));
+            Ok(())
+        })?;
         println!("{}", json!({"enabled": false, "outcome": "DISABLED"}));
         return Ok(0);
     }
@@ -349,23 +377,28 @@ pub async fn cmd_bind_cloud(config_path: &Path, args: &BindCloudArgs) -> Result<
     let loc_raw = match args.location_id {
         Some(id) => id,
         None => {
-            let line = prompt_visible_line("请输入 AirGradient Location ID: ")?;
+            let line = prompt_required_visible_line("请输入 AirGradient Location ID: ")?;
             line.parse::<u32>()
                 .context("Location ID must be a positive 32-bit integer")?
         }
     };
     let loc_id = CloudLocationId::try_new(loc_raw)?;
     let raw_tok = read_secret_input(args.token_stdin, "请输入 AirGradient API Token: ")?;
-    let api_tok = CloudApiToken::try_new(raw_tok)?;
+    let api_tok = CloudApiToken::try_new(raw_tok.as_str())?;
 
-    {
-        let src_obj = ensure_child_object(&mut doc, "source")?;
+    update_config_json_locked(config_path, sandbox, |doc| {
+        let src_obj = ensure_child_object_core(doc, "source")?;
+        let prev_rev = src_obj
+            .get("binding_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
         src_obj.insert("cloud_location_id".to_owned(), json!(loc_id.get()));
         src_obj.insert(
             "cloud_api_token".to_owned(),
             Value::String(api_tok.expose_token().to_owned()),
         );
         src_obj.insert("cloud_backfill_enabled".to_owned(), Value::Bool(true));
+        src_obj.insert("binding_revision".to_owned(), json!(prev_rev + 1));
         if let Some(ref earliest) = args.earliest_date {
             src_obj.insert(
                 "cloud_earliest_date".to_owned(),
@@ -378,9 +411,9 @@ pub async fn cmd_bind_cloud(config_path: &Path, args: &BindCloudArgs) -> Result<
                 Value::String(base.trim().to_owned()),
             );
         }
-    }
+        Ok(())
+    })?;
 
-    save_config_json_atomic(config_path, &doc, sandbox)?;
     let cfg = load_effective_config(config_path, None, false)?;
     let (ok, outcome, scope_hash) = probe_ag_cloud(
         &cfg.source.cloud_backfill.api_base_url,
@@ -551,8 +584,18 @@ pub async fn cmd_bind_eight_sleep(
 
     match args.mode {
         BedModeArg::Ready | BedModeArg::Synthetic => {
-            let next_rev = {
-                let es_obj = ensure_child_object(&mut doc, "eight_sleep")?;
+            let mut next_rev = 2_u64;
+            update_config_json_locked(config_path, sandbox, |doc_locked| {
+                let es_obj = ensure_child_object_core(doc_locked, "eight_sleep")?;
+                if let Some(ref tz) = args.tz {
+                    es_obj.insert("timezone".to_owned(), Value::String(tz.trim().to_owned()));
+                }
+                if let Some(ref b) = args.base_url {
+                    es_obj.insert("base_url".to_owned(), Value::String(b.trim().to_owned()));
+                }
+                if let Some(ref a) = args.auth_url {
+                    es_obj.insert("auth_url".to_owned(), Value::String(a.trim().to_owned()));
+                }
                 let prev = es_obj
                     .get("binding_revision")
                     .and_then(Value::as_u64)
@@ -561,10 +604,11 @@ pub async fn cmd_bind_eight_sleep(
                     "mode".to_owned(),
                     Value::String(args.mode.as_config_str().to_owned()),
                 );
-                es_obj.insert("binding_revision".to_owned(), json!(prev + 1));
-                prev + 1
-            };
-            save_config_json_atomic(config_path, &doc, sandbox)?;
+                next_rev = prev + 1;
+                es_obj.insert("binding_revision".to_owned(), json!(next_rev));
+                Ok(())
+            })?;
+            zeroize_json_value(&mut doc);
             let cfg = load_effective_config(config_path, db_override, false)?;
             let writer = SqliteWriterHandle::spawn_file(&cfg.db_path, None)?;
             let reader = SqliteReaderPool::open(&cfg.db_path, SqliteReadMode::LiveWal, 2)?;
@@ -592,7 +636,9 @@ pub async fn cmd_bind_eight_sleep(
             Ok(0)
         }
         BedModeArg::Live => {
-            bind_bed_live_mode(config_path, db_override, &mut doc, args, sandbox).await
+            let res = bind_bed_live_mode(config_path, db_override, &mut doc, args, sandbox).await;
+            zeroize_json_value(&mut doc);
+            res
         }
     }
 }
@@ -694,12 +740,14 @@ async fn bind_bed_live_mode(
 ) -> Result<i32> {
     let email = match args.email {
         Some(ref e) => e.trim().to_owned(),
-        None => prompt_visible_line("请输入 Eight Sleep 注册邮箱（留空保持 READY）: ")?,
+        None => prompt_optional_visible_line("请输入 Eight Sleep 注册邮箱（留空保持 READY）: ")?,
     };
     if email.is_empty() {
-        let es_obj = ensure_child_object(doc, "eight_sleep")?;
-        es_obj.insert("mode".to_owned(), Value::String("READY".to_owned()));
-        save_config_json_atomic(config_path, doc, sandbox)?;
+        update_config_json_locked(config_path, sandbox, |doc_locked| {
+            let es_obj = ensure_child_object_core(doc_locked, "eight_sleep")?;
+            es_obj.insert("mode".to_owned(), Value::String("READY".to_owned()));
+            Ok(())
+        })?;
         println!(
             "{}",
             json!({"eight_sleep_mode": "READY", "authenticated": false, "outcome": "SKIPPED"})
@@ -708,56 +756,92 @@ async fn bind_bed_live_mode(
     }
 
     let password = read_secret_input(args.password_stdin, "请输入 Eight Sleep 登录密码: ")?;
+    if password.is_empty() {
+        return Err(anyhow!("Eight Sleep password must not be empty"));
+    }
     let existing_cid = doc
         .get("eight_sleep")
         .and_then(|e| e.get("client_id"))
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
     let existing_csec = doc
         .get("eight_sleep")
         .and_then(|e| e.get("client_secret"))
         .and_then(Value::as_str)
-        .map(str::to_owned);
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| Zeroizing::new(s.to_owned()));
 
-    let client_id = match (&args.client_id, existing_cid) {
-        (Some(cid), _) => cid.trim().to_owned(),
-        (None, Some(cid)) => cid,
-        (None, None) => prompt_visible_line("请输入 Eight Sleep OAuth client_id: ")?,
-    };
-    let client_secret = match (args.client_secret_stdin, existing_csec) {
-        (true, _) => read_secret_input(true, "")?,
-        (false, Some(sec)) if args.client_id.is_none() => sec,
-        (false, _) => read_secret_input(false, "请输入 Eight Sleep OAuth client_secret: ")?,
-    };
+    let env_cid = std::env::var("CTDS_ES_CLIENT_ID")
+        .or_else(|_| std::env::var("CTDS_EIGHT_SLEEP_CLIENT_ID"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let env_csec = std::env::var("CTDS_ES_CLIENT_SECRET")
+        .or_else(|_| std::env::var("CTDS_EIGHT_SLEEP_CLIENT_SECRET"))
+        .ok()
+        .map(|s| Zeroizing::new(s.trim().to_owned()))
+        .filter(|s| !s.is_empty());
 
-    let next_rev = {
+    let client_id = match (&args.client_id, env_cid, existing_cid) {
+        (Some(cid), _, _) => cid.trim().to_owned(),
+        (None, Some(cid), _) => cid,
+        (None, None, Some(cid)) => cid,
+        (None, None, None) => prompt_required_visible_line(
+            "请输入 Eight Sleep OAuth client_id: ",
+        )
+        .context(
+            "Eight Sleep LIVE OAuth requires client_id (pass --client-id, set CTDS_ES_CLIENT_ID, or run in an interactive terminal)",
+        )?,
+    };
+    let client_secret = match (args.client_secret_stdin, env_csec, existing_csec) {
+        (true, _, _) => read_secret_input(true, "")?,
+        (false, Some(sec), _) => sec,
+        (false, None, Some(sec)) if args.client_id.is_none() => sec,
+        (false, None, _) => read_secret_input(
+            false,
+            "请输入 Eight Sleep OAuth client_secret: ",
+        )
+        .context(
+            "Eight Sleep LIVE OAuth requires client_secret (pass --client-secret-stdin, set CTDS_ES_CLIENT_SECRET, or run in an interactive terminal)",
+        )?,
+    };
+    if client_id.is_empty() || client_secret.is_empty() {
+        return Err(anyhow!(
+            "Eight Sleep OAuth client_id and client_secret must both be non-empty"
+        ));
+    }
+
+    {
         let es_obj = ensure_child_object(doc, "eight_sleep")?;
         let prev = es_obj
             .get("binding_revision")
             .and_then(Value::as_u64)
             .unwrap_or(1);
         es_obj.insert("mode".to_owned(), Value::String("LIVE".to_owned()));
-        es_obj.insert("email".to_owned(), Value::String(email));
-        es_obj.insert("password".to_owned(), Value::String(password));
-        es_obj.insert("client_id".to_owned(), Value::String(client_id));
-        es_obj.insert("client_secret".to_owned(), Value::String(client_secret));
+        es_obj.insert("email".to_owned(), Value::String(email.clone()));
+        es_obj.insert(
+            "password".to_owned(),
+            Value::String(password.as_str().to_owned()),
+        );
+        es_obj.insert("client_id".to_owned(), Value::String(client_id.clone()));
+        es_obj.insert(
+            "client_secret".to_owned(),
+            Value::String(client_secret.as_str().to_owned()),
+        );
         es_obj.remove("bearer_token");
         es_obj.remove("refresh_token");
         es_obj.insert("binding_revision".to_owned(), json!(prev + 1));
-        prev + 1
-    };
+    }
 
     // Validate before touching network
     let temp_cfg = ctds_core::NodeConfig::from_json_value(doc, sandbox)?;
     let http = build_external_https_client(Duration::from_secs(12), sandbox)?;
-    let persister: Arc<dyn ctds_connectors::eight_sleep::live::BedAuthStatePersister> = Arc::new(
-        crate::runtime::FileBedAuthPersister::new(config_path.to_path_buf(), sandbox),
-    );
     let client = ctds_connectors::eight_sleep::live::BedMicroenvClient::from_config(
         http,
         &temp_cfg.bed_microenv,
         None,
-        Some(persister),
+        None,
         sandbox,
     )?;
 
@@ -765,29 +849,59 @@ async fn bind_bed_live_mode(
     let now = clock.now_utc();
     let _ = client.refresh_or_authenticate(now).await?;
     let (uid, did) = client.discover_ids(now).await?;
+    let snap_opt = client.session_snapshot();
 
-    if let Some(snap) = client.session_snapshot() {
-        let es_obj = ensure_child_object(doc, "eight_sleep")?;
-        if let Some(ref b) = snap.bearer_token {
-            es_obj.insert(
-                "bearer_token".to_owned(),
-                Value::String(b.expose_secret().to_owned()),
-            );
+    let mut next_rev = 2_u64;
+    update_config_json_locked(config_path, sandbox, |doc_locked| {
+        let es_obj = ensure_child_object_core(doc_locked, "eight_sleep")?;
+        let prev = es_obj
+            .get("binding_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        if let Some(ref tz) = args.tz {
+            es_obj.insert("timezone".to_owned(), Value::String(tz.trim().to_owned()));
         }
-        if let Some(ref r) = snap.refresh_token {
-            es_obj.insert(
-                "refresh_token".to_owned(),
-                Value::String(r.expose_secret().to_owned()),
-            );
+        if let Some(ref b) = args.base_url {
+            es_obj.insert("base_url".to_owned(), Value::String(b.trim().to_owned()));
         }
-        if let Some(exp) = snap.token_expires_at {
-            es_obj.insert("token_expires_at".to_owned(), json!(exp));
+        if let Some(ref a) = args.auth_url {
+            es_obj.insert("auth_url".to_owned(), Value::String(a.trim().to_owned()));
         }
-        es_obj.insert("user_id".to_owned(), Value::String(uid));
-        es_obj.insert("device_id".to_owned(), Value::String(did));
-    }
+        es_obj.insert("mode".to_owned(), Value::String("LIVE".to_owned()));
+        es_obj.insert("email".to_owned(), Value::String(email.clone()));
+        es_obj.insert(
+            "password".to_owned(),
+            Value::String(password.as_str().to_owned()),
+        );
+        es_obj.insert("client_id".to_owned(), Value::String(client_id.clone()));
+        es_obj.insert(
+            "client_secret".to_owned(),
+            Value::String(client_secret.as_str().to_owned()),
+        );
+        if let Some(ref snap) = snap_opt {
+            if let Some(ref b) = snap.bearer_token {
+                es_obj.insert(
+                    "bearer_token".to_owned(),
+                    Value::String(b.expose_secret().to_owned()),
+                );
+            }
+            if let Some(ref r) = snap.refresh_token {
+                es_obj.insert(
+                    "refresh_token".to_owned(),
+                    Value::String(r.expose_secret().to_owned()),
+                );
+            }
+            if let Some(exp) = snap.token_expires_at {
+                es_obj.insert("token_expires_at".to_owned(), json!(exp));
+            }
+        }
+        es_obj.insert("user_id".to_owned(), Value::String(uid.clone()));
+        es_obj.insert("device_id".to_owned(), Value::String(did.clone()));
+        next_rev = prev + 1;
+        es_obj.insert("binding_revision".to_owned(), json!(next_rev));
+        Ok(())
+    })?;
 
-    save_config_json_atomic(config_path, doc, sandbox)?;
     let cfg = load_effective_config(config_path, db_override, false)?;
     let writer = SqliteWriterHandle::spawn_file(&cfg.db_path, None)?;
     let reader = SqliteReaderPool::open(&cfg.db_path, SqliteReadMode::LiveWal, 2)?;
@@ -933,33 +1047,86 @@ fn load_or_default_json(config_path: &Path) -> Result<Value> {
     }
 }
 
-fn ensure_child_object<'a>(doc: &'a mut Value, key: &str) -> Result<&'a mut Map<String, Value>> {
+fn ensure_child_object_core<'a>(
+    doc: &'a mut Value,
+    key: &str,
+) -> std::result::Result<&'a mut Map<String, Value>, ctds_core::CoreError> {
     let root = doc
         .as_object_mut()
-        .ok_or_else(|| anyhow!("config root must be a JSON object"))?;
+        .ok_or_else(|| ctds_core::CoreError::ConfigInvalid {
+            detail: "config root must be a JSON object".to_owned(),
+        })?;
     if !root.contains_key(key) {
         root.insert(key.to_owned(), Value::Object(Map::new()));
     }
     root.get_mut(key)
         .and_then(Value::as_object_mut)
-        .ok_or_else(|| anyhow!("config `{key}` must be a JSON object"))
+        .ok_or_else(|| ctds_core::CoreError::ConfigInvalid {
+            detail: format!("config `{key}` must be a JSON object"),
+        })
 }
 
-fn prompt_visible_line(prompt: &str) -> Result<String> {
-    print!("{prompt}");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
-    Ok(line.trim().to_owned())
+fn ensure_child_object<'a>(doc: &'a mut Value, key: &str) -> Result<&'a mut Map<String, Value>> {
+    ensure_child_object_core(doc, key).map_err(Into::into)
 }
 
-fn read_secret_input(from_stdin: bool, prompt: &str) -> Result<String> {
+/// Reads an optional visible terminal line (`""` allowed on user Enter), preferring `/dev/tty`
+/// when `stdin` is redirected (e.g. `--password-stdin`) and failing cleanly on non-interactive EOF.
+#[cfg(feature = "eight-sleep")]
+fn prompt_optional_visible_line(prompt: &str) -> Result<String> {
+    let (line, n_bytes) = read_interactive_visible_line(prompt)?;
+    if n_bytes == 0 {
+        return Err(anyhow!(
+            "interactive terminal input unavailable (EOF); pass explicit CLI flags instead"
+        ));
+    }
+    Ok(line)
+}
+
+/// Reads a required non-empty visible terminal line, preferring `/dev/tty` when `stdin` is redirected.
+fn prompt_required_visible_line(prompt: &str) -> Result<String> {
+    let (line, n_bytes) = read_interactive_visible_line(prompt)?;
+    if n_bytes == 0 || line.is_empty() {
+        return Err(anyhow!("required input was empty or stdin reached EOF"));
+    }
+    Ok(line)
+}
+
+fn read_interactive_visible_line(prompt: &str) -> Result<(String, usize)> {
+    if io::stdin().is_terminal() {
+        print!("{prompt}");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        let n = io::stdin().lock().read_line(&mut line)?;
+        return Ok((line.trim().to_owned(), n));
+    }
+    if let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") {
+        tty.write_all(prompt.as_bytes())?;
+        tty.flush()?;
+        let mut reader = BufReader::new(tty);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        return Ok((line.trim().to_owned(), n));
+    }
+    Err(anyhow!(
+        "no controlling terminal available for interactive prompt"
+    ))
+}
+
+fn read_secret_input(from_stdin: bool, prompt: &str) -> Result<Zeroizing<String>> {
     if from_stdin {
-        let mut buf = String::new();
-        io::stdin().read_to_string(&mut buf)?;
-        Ok(buf.trim().to_owned())
+        let mut buf = Zeroizing::new(String::new());
+        let n = io::stdin().lock().read_line(&mut buf)?;
+        if n == 0 {
+            return Err(anyhow!(
+                "expected secret line on stdin, but stdin reached EOF"
+            ));
+        }
+        let trimmed = Zeroizing::new(buf.trim().to_owned());
+        Ok(trimmed)
     } else {
-        let pw = rpassword::prompt_password(prompt)?;
-        Ok(pw.trim().to_owned())
+        let pw = Zeroizing::new(rpassword::prompt_password(prompt)?);
+        let trimmed = Zeroizing::new(pw.trim().to_owned());
+        Ok(trimmed)
     }
 }

@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config_model::NodeConfig;
 use crate::downsample::{
-    downsample_minmax, downsample_uniform, CARD_TREND_MAX_POINTS, HISTORY_SERIES_MAX_POINTS,
-    MODAL_MINMAX_MAX_POINTS,
+    downsample_uniform, CARD_TREND_MAX_POINTS, HISTORY_SERIES_MAX_POINTS, MODAL_MINMAX_MAX_POINTS,
 };
 use crate::error::CoreError;
 use crate::ports::{CloudSyncSnapshot, CloudSyncStatusProvider, ReadOnlyStore, TimeSeriesPoint};
@@ -645,10 +644,21 @@ pub fn build_metric_series(
 
             let (provenance, total_count, min_value, max_value, avg_value, points) =
                 if let Some((_, prov)) = backing {
-                    let raw = store.series(&cfg.room_id, metric, since, None, None, prov)?;
-                    let (cnt, min_v, max_v, avg_v) = summarize_points(&raw);
-                    let down = downsample_minmax(&raw, MODAL_MINMAX_MAX_POINTS);
-                    (Some(prov.as_sql_str()), cnt, min_v, max_v, avg_v, down)
+                    let sum = store.series_summarized_minmax(
+                        &cfg.room_id,
+                        metric,
+                        since,
+                        MODAL_MINMAX_MAX_POINTS,
+                        prov,
+                    )?;
+                    (
+                        Some(prov.as_sql_str()),
+                        sum.total_count,
+                        sum.min_value,
+                        sum.max_value,
+                        sum.avg_value,
+                        sum.points,
+                    )
                 } else {
                     (None, 0, None, None, None, Vec::new())
                 };

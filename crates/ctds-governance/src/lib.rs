@@ -128,6 +128,42 @@ mod tests {
             Some("127.0.0.1:8765"),
             Some("http://127.0.0.1:8765"),
         )?;
+
+        // RT-03a regression: `extra_allowed_networks` grants ReadAccessCap ONLY, NEVER LoopbackAdminCap!
+        let mut subnet_policy = HttpAccessPolicy::loopback_only(8765);
+        subnet_policy
+            .extra_allowed_networks
+            .push(IpCidr::parse("10.0.0.0/8")?);
+        let vlan_peer = IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40));
+        assert!(authorize_read_access(&subnet_policy, vlan_peer, Some("127.0.0.1:8765")).is_ok());
+        assert_eq!(
+            authorize_loopback_admin(&subnet_policy, vlan_peer, Some("127.0.0.1:8765"), None),
+            Err(GovernanceError::LoopbackOnly { peer: vlan_peer })
+        );
+
+        // RT-03a regression: Container bridge `172.17.0.1` is denied LoopbackAdminCap when `--lan` is active
+        let docker_bridge_peer = IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1));
+        let mut container_lan = HttpAccessPolicy::loopback_only(8765);
+        container_lan.in_container = true;
+        container_lan.allow_lan_read = true;
+        container_lan.bind_wildcard = true;
+        assert!(authorize_read_access(
+            &container_lan,
+            docker_bridge_peer,
+            Some("192.168.1.10:8765")
+        )
+        .is_ok());
+        assert_eq!(
+            authorize_loopback_admin(
+                &container_lan,
+                docker_bridge_peer,
+                Some("127.0.0.1:8765"),
+                None
+            ),
+            Err(GovernanceError::LoopbackOnly {
+                peer: docker_bridge_peer
+            })
+        );
         Ok(())
     }
 
@@ -236,11 +272,14 @@ mod tests {
         assert_no_forbidden_fields(&payload)?;
         assert_eq!(payload.get("pm02"), Some(&json!(14)));
 
-        let dirty_log = "GET https://api.airgradient.com/public/api/v1/locations/123456/measures/raw?token=ag_secret_999 Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9 user=alice@example.org id=550e8400-e29b-41d4-a716-446655440000 topic=airgradient/readings/84fce6123456 {\"password\": \"my_pass_123\"}";
+        let dirty_log = "GET https://api.airgradient.com/public/api/v1/locations/123456/measures/raw?token=ag_secret_999&password=form_pw_777 Authorization: Bearer abcd12/base64+slash/secret9999== short: Bearer tok88888 user=alice@example.org id=550e8400-e29b-41d4-a716-446655440000 topic=airgradient/readings/84fce6123456 {\"password\": \"my_pass_123\"}";
         let clean_log = redact_diagnostic_line(dirty_log);
         assert!(!clean_log.contains("123456"));
         assert!(!clean_log.contains("ag_secret_999"));
-        assert!(!clean_log.contains("eyJhbGci"));
+        assert!(!clean_log.contains("form_pw_777"));
+        assert!(!clean_log.contains("abcd12"));
+        assert!(!clean_log.contains("secret9999"));
+        assert!(!clean_log.contains("tok88888"));
         assert!(!clean_log.contains("alice@"));
         assert!(clean_log.contains("a***@example.org"));
         assert!(!clean_log.contains("446655440000"));

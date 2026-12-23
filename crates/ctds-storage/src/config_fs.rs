@@ -13,17 +13,53 @@
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ctds_core::NodeConfig;
 use ctds_ledger::parse_strict_json;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::StorageError;
 
 /// Maximum permitted byte size of `config.json` (`256 KiB`).
 pub const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
+
+const CONFIG_LOCK_STALE_AGE: Duration = Duration::from_secs(15);
+const CONFIG_LOCK_RETRY_SLEEP: Duration = Duration::from_millis(15);
+const CONFIG_LOCK_MAX_ATTEMPTS: u32 = 200;
+
+/// Recursively overwrites all string buffers inside a parsed configuration [`Value`] with zeros
+/// before dropping so transient plaintext passwords and OAuth tokens do not linger in heap memory.
+pub fn zeroize_json_value(value: &mut Value) {
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Computes the SHA-256 fingerprint of a regular `config.json` file (reading bytes into a
+/// zeroizing buffer and refusing symbolic links) for content-exact hot-reload detection.
+///
+/// # Errors
+/// Returns [`StorageError`] if `path` is missing, is a symlink/special file, or exceeds `256 KiB`.
+pub fn compute_config_sha256(path: impl AsRef<Path>) -> Result<[u8; 32], StorageError> {
+    let raw = read_regular_config_bytes(path.as_ref())?;
+    Ok(Sha256::digest(raw.as_slice()).into())
+}
 
 /// Default template JSON written by [`init_default_config_file`] (`SYNTHETIC` + `READY`, zero secrets).
 #[must_use]
@@ -63,6 +99,12 @@ pub fn default_config_template_json() -> Value {
 /// or contains invalid/duplicate-key JSON.
 pub fn load_config_json_from_path(path: impl AsRef<Path>) -> Result<Value, StorageError> {
     let p = path.as_ref();
+    let buf = read_regular_config_bytes(p)?;
+    let cap = usize::try_from(MAX_CONFIG_FILE_BYTES).unwrap_or(262_144);
+    Ok(parse_strict_json(&buf, cap)?)
+}
+
+fn read_regular_config_bytes(p: &Path) -> Result<Zeroizing<Vec<u8>>, StorageError> {
     let meta = fs::symlink_metadata(p).map_err(|source| StorageError::Io {
         path: p.to_path_buf(),
         source,
@@ -89,8 +131,9 @@ pub fn load_config_json_from_path(path: impl AsRef<Path>) -> Result<Value, Stora
             source,
         })?;
 
-    let cap = usize::try_from(MAX_CONFIG_FILE_BYTES).unwrap_or(262_144);
-    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(1024));
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        usize::try_from(meta.len()).unwrap_or(1024),
+    ));
     file.take(MAX_CONFIG_FILE_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|source| StorageError::Io {
@@ -104,8 +147,7 @@ pub fn load_config_json_from_path(path: impl AsRef<Path>) -> Result<Value, Stora
             limit: MAX_CONFIG_FILE_BYTES,
         });
     }
-
-    Ok(parse_strict_json(&buf, cap)?)
+    Ok(buf)
 }
 
 /// Loads, strict-parses, and validates a [`NodeConfig`] from `path` (or returns
@@ -121,8 +163,10 @@ pub fn load_node_config_from_path(
     let p = path.as_ref();
     match fs::symlink_metadata(p) {
         Ok(_) => {
-            let raw_val = load_config_json_from_path(p)?;
-            Ok(NodeConfig::from_json_value(&raw_val, sandbox_mode)?)
+            let mut raw_val = load_config_json_from_path(p)?;
+            let parsed = NodeConfig::from_json_value(&raw_val, sandbox_mode);
+            zeroize_json_value(&mut raw_val);
+            Ok(parsed?)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound && allow_missing_default => {
             Ok(NodeConfig::default_synthetic()?)
@@ -171,8 +215,10 @@ pub fn save_config_json_atomic(
         }
     }
 
-    let mut payload = serde_json::to_vec_pretty(doc)
-        .map_err(|e| ctds_ledger::LedgerError::InvalidJson(e.to_string()))?;
+    let mut payload = Zeroizing::new(
+        serde_json::to_vec_pretty(doc)
+            .map_err(|e| ctds_ledger::LedgerError::InvalidJson(e.to_string()))?,
+    );
     payload.push(b'\n');
 
     let file_name = p
@@ -325,4 +371,122 @@ pub fn enforce_and_verify_0600(path: impl AsRef<Path>) -> Result<(), StorageErro
         });
     }
     Ok(())
+}
+
+struct ScopedConfigLock {
+    lock_path: PathBuf,
+}
+
+impl ScopedConfigLock {
+    fn acquire(config_path: &Path) -> Result<Self, StorageError> {
+        if let Some(parent) = config_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                let mut builder = DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(parent).map_err(|source| StorageError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+        let file_name = config_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let lock_path = config_path.with_file_name(format!(".{file_name}.lock"));
+
+        for _ in 0..CONFIG_LOCK_MAX_ATTEMPTS {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={}", std::process::id());
+                    return Ok(Self { lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if is_stale_lockfile(&lock_path) {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    thread::sleep(CONFIG_LOCK_RETRY_SLEEP);
+                }
+                Err(source) => {
+                    return Err(StorageError::Io {
+                        path: lock_path,
+                        source,
+                    });
+                }
+            }
+        }
+        Err(StorageError::Io {
+            path: lock_path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "timed out acquiring exclusive config.json lock",
+            ),
+        })
+    }
+}
+
+impl Drop for ScopedConfigLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn is_stale_lockfile(lock_path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(lock_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age > CONFIG_LOCK_STALE_AGE)
+}
+
+/// Executes an atomic cross-process locked read-modify-write update on `config.json`.
+///
+/// Prevents concurrent credential overwrites between the background daemon's OAuth token persister
+/// and interactive operator `ctds bind-*` commands, and automatically zeroizes the transient JSON
+/// tree before returning the validated [`NodeConfig`].
+///
+/// # Errors
+/// Returns [`StorageError`] if lock acquisition, JSON decoding, `mutate`, schema validation, or
+/// `0600` atomic persistence fails.
+pub fn update_config_json_locked<F>(
+    path: impl AsRef<Path>,
+    sandbox_mode: bool,
+    mutate: F,
+) -> Result<NodeConfig, StorageError>
+where
+    F: FnOnce(&mut Value) -> Result<(), StorageError>,
+{
+    let p = path.as_ref();
+    let _lock = ScopedConfigLock::acquire(p)?;
+    let mut doc = match fs::symlink_metadata(p) {
+        Ok(_) => load_config_json_from_path(p)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_config_template_json(),
+        Err(source) => {
+            return Err(StorageError::Io {
+                path: p.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let res = (|| -> Result<NodeConfig, StorageError> {
+        mutate(&mut doc)?;
+        save_config_json_atomic(p, &doc, sandbox_mode)?;
+        Ok(NodeConfig::from_json_value(&doc, sandbox_mode)?)
+    })();
+    zeroize_json_value(&mut doc);
+    res
 }

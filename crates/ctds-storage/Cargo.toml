@@ -12,7 +12,6 @@ workspace = true
 
 [features]
 default = []
-sqlcipher = []
 
 [dependencies]
 ctds-core = { workspace = true }
@@ -22,9 +21,12 @@ ctds-types = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
 rusqlite = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
-sha2 = { workspace = true }
 tempfile = { workspace = true }

@@ -29,9 +29,9 @@ pub async fn cmd_service(
 ) -> Result<i32> {
     match args.action {
         ServiceAction::Start => service_start(config_path, db_override, args).await,
-        ServiceAction::Stop => Ok(service_stop(config_path)),
+        ServiceAction::Stop => Ok(service_stop(config_path, db_override)),
         ServiceAction::Restart => {
-            let _ = service_stop(config_path);
+            let _ = service_stop(config_path, db_override);
             service_start(config_path, db_override, args).await
         }
         ServiceAction::Status => service_status(config_path, db_override).await,
@@ -76,6 +76,29 @@ fn read_running_pid(pid_file: &Path) -> Option<u32> {
     }
 }
 
+fn find_listening_ctds_pids(port: u16) -> Vec<u32> {
+    let self_pid = std::process::id();
+    let tcp_arg = format!("tcp:{port}");
+    let Ok(out) = Command::new("lsof")
+        .args(["-nP", "-ti", &tcp_arg, "-sTCP:LISTEN"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut pids = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Ok(pid) = line.trim().parse::<u32>() {
+            if pid != 0 && pid != self_pid && !pids.contains(&pid) && is_ctds_pid_alive(pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
 async fn probe_local_json(port: u16, path: &str, timeout_dur: Duration) -> Option<Value> {
     let client = build_lan_readonly_http_client(timeout_dur).ok()?;
     let url = format!("http://127.0.0.1:{port}{path}");
@@ -116,8 +139,23 @@ async fn service_start(
 
     let running_pid = read_running_pid(&pid_file);
     let ready_doc = probe_local_json(port, "/readyz", Duration::from_millis(800)).await;
-    if let (Some(pid), Some(ref rdoc)) = (running_pid, &ready_doc) {
+    let active_pid = running_pid.or_else(|| {
+        if ready_doc
+            .as_ref()
+            .and_then(|d| d.get("ready"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            find_listening_ctds_pids(port).into_iter().next()
+        } else {
+            None
+        }
+    });
+    if let (Some(pid), Some(ref rdoc)) = (active_pid, &ready_doc) {
         if rdoc.get("ready").and_then(Value::as_bool) == Some(true) {
+            if running_pid.is_none() {
+                let _ = write_pid_file_0600(&pid_file, pid);
+            }
             println!("============================================================");
             println!("  StarMap (CTDS) 空间与微环境采集底座 (Rust Engine)");
             println!("============================================================");
@@ -137,6 +175,9 @@ async fn service_start(
 
     if pid_file.exists() {
         let _ = fs::remove_file(&pid_file);
+    }
+    for stale_pid in find_listening_ctds_pids(port) {
+        terminate_ctds_pid(stale_pid);
     }
 
     let log_out = OpenOptions::new()
@@ -166,7 +207,7 @@ async fn service_start(
         .stderr(Stdio::from(log_err))
         .process_group(0);
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .context("failed to spawn detached `ctds serve` daemon")?;
     let pid = child.id();
@@ -176,6 +217,14 @@ async fn service_start(
     let mut ready = false;
     for _ in 0..25 {
         sleep(Duration::from_millis(200)).await;
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            let _ = fs::remove_file(&pid_file);
+            eprintln!(
+                "[ERROR] 后台服务进程提前退出 (PID: {pid}, status: {exit_status})，请检查日志: {}",
+                log_file.display()
+            );
+            return Ok(1);
+        }
         if let Some(doc) = probe_local_json(port, "/readyz", Duration::from_millis(500)).await {
             if doc.get("ready").and_then(Value::as_bool) == Some(true) {
                 ready = true;
@@ -185,6 +234,9 @@ async fn service_start(
     }
 
     if !ready {
+        if !is_ctds_pid_alive(pid) {
+            let _ = fs::remove_file(&pid_file);
+        }
         eprintln!(
             "[ERROR] 服务启动超时 (PID: {pid})，请检查日志: {}",
             log_file.display()
@@ -204,17 +256,7 @@ async fn service_start(
     Ok(0)
 }
 
-fn service_stop(config_path: &Path) -> i32 {
-    let (_, pid_file, _) = daemon_paths(config_path);
-    let Some(pid) = read_running_pid(&pid_file) else {
-        if pid_file.exists() {
-            let _ = fs::remove_file(&pid_file);
-        }
-        println!("未检测到运行中的 StarMap (CTDS) 后台服务。");
-        return 0;
-    };
-
-    println!("正在停止 StarMap (CTDS) 后台服务 (PID: {pid})...");
+fn terminate_ctds_pid(pid: u32) {
     let _ = Command::new("kill")
         .args(["-s", "TERM", &pid.to_string()])
         .status();
@@ -222,7 +264,7 @@ fn service_stop(config_path: &Path) -> i32 {
     for _ in 0..25 {
         std::thread::sleep(Duration::from_millis(200));
         if !is_ctds_pid_alive(pid) {
-            break;
+            return;
         }
     }
     if is_ctds_pid_alive(pid) {
@@ -231,10 +273,41 @@ fn service_stop(config_path: &Path) -> i32 {
             .status();
         std::thread::sleep(Duration::from_millis(150));
     }
+}
+
+fn service_stop(config_path: &Path, db_override: Option<&Path>) -> i32 {
+    let (_, pid_file, _) = daemon_paths(config_path);
+    let port =
+        load_effective_config(config_path, db_override, true).map_or(8765, |cfg| cfg.listen_port);
+
+    let mut target_pids = Vec::new();
+    if let Some(pid) = read_running_pid(&pid_file) {
+        target_pids.push(pid);
+    }
+    for orphan_pid in find_listening_ctds_pids(port) {
+        if !target_pids.contains(&orphan_pid) {
+            target_pids.push(orphan_pid);
+        }
+    }
+
+    if target_pids.is_empty() {
+        if pid_file.exists() {
+            let _ = fs::remove_file(&pid_file);
+        }
+        println!("未检测到运行中的 StarMap (CTDS) 后台服务。");
+        return 0;
+    }
+
+    for pid in &target_pids {
+        println!("正在停止 StarMap (CTDS) 后台服务 (PID: {pid})...");
+        terminate_ctds_pid(*pid);
+    }
     if pid_file.exists() {
         let _ = fs::remove_file(&pid_file);
     }
-    println!("已停止 StarMap (CTDS) 后台服务 (PID: {pid})。");
+    for pid in &target_pids {
+        println!("已停止 StarMap (CTDS) 后台服务 (PID: {pid})。");
+    }
     0
 }
 
@@ -242,16 +315,21 @@ async fn service_status(config_path: &Path, db_override: Option<&Path>) -> Resul
     let (_, pid_file, log_file) = daemon_paths(config_path);
     let cfg = load_effective_config(config_path, db_override, true)?;
     let port = cfg.listen_port;
-    let pid = read_running_pid(&pid_file);
     let ready_doc = probe_local_json(port, "/readyz", Duration::from_millis(800)).await;
-    let display_path = format!("/api/v1/rooms/{}/display", cfg.room_id.as_str());
-    let disp_doc = probe_local_json(port, &display_path, Duration::from_millis(1200)).await;
-
     let is_ready = ready_doc
         .as_ref()
         .and_then(|d| d.get("ready"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let pid = read_running_pid(&pid_file).or_else(|| {
+        if is_ready {
+            find_listening_ctds_pids(port).into_iter().next()
+        } else {
+            None
+        }
+    });
+    let display_path = format!("/api/v1/rooms/{}/display", cfg.room_id.as_str());
+    let disp_doc = probe_local_json(port, &display_path, Duration::from_millis(1200)).await;
 
     println!(
         "{}",

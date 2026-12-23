@@ -84,6 +84,14 @@ impl MqttReadOnlySubscriberHandle {
 /// # Errors
 /// Returns [`ConnectorError::InvalidConfig`] if `mqtt_broker_url` is missing or malformed.
 pub fn parse_mqtt_broker_endpoint(raw_url: &str) -> Result<String, ConnectorError> {
+    if raw_url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '%'))
+    {
+        return Err(ConnectorError::InvalidConfig {
+            reason: "mqtt_broker_url must not contain whitespace, control, backslash, or percent characters",
+        });
+    }
     let Some(rest) = raw_url.strip_prefix("mqtt://") else {
         return Err(ConnectorError::InvalidConfig {
             reason: "mqtt_broker_url must start with mqtt://",

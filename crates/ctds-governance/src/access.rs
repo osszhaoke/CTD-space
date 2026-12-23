@@ -147,20 +147,27 @@ pub fn authorize_read_access(
     peer_ip: IpAddr,
     host_header: Option<&str>,
 ) -> Result<ReadAccessCap, GovernanceError> {
-    if !is_allowed_http_peer(policy, peer_ip, policy.allow_lan_read) {
+    if !is_allowed_read_http_peer(policy, peer_ip) {
         return Err(GovernanceError::LoopbackOnly { peer: peer_ip });
     }
     validate_host_header(policy, host_header)?;
     Ok(ReadAccessCap::mint())
 }
 
-/// Verifies `peer_ip` (forcing `allow_lan = false`), `Host`, and `Origin` for administrative
-/// display-field writes and mints a [`LoopbackAdminCap`].
+/// Verifies `peer_ip`, `Host`, and `Origin` for administrative display-field writes and mints a
+/// [`LoopbackAdminCap`].
 ///
-/// Even when `policy.allow_lan_read == true`, LAN peers are strictly denied (`HTTP 403 LOOPBACK_ONLY`).
+/// ## Privilege Boundary Invariants (`RT-03a`)
+/// 1. `CTDS_ALLOWED_NETWORKS` (`extra_allowed_networks`) grants **read-only** access and never
+///    escalates to `LoopbackAdminCap`.
+/// 2. Even when `policy.allow_lan_read == true`, LAN peers are strictly denied (`HTTP 403 LOOPBACK_ONLY`).
+/// 3. In container mode (`in_container == true`), the Docker bridge CIDR (`172.16.0.0/12`) is
+///    accepted for admin writes **only** when LAN sharing is disabled (`!policy.allow_lan_read`,
+///    where host port-publishing is restricted to `127.0.0.1:8765:8765`) AND `Host` is strictly a
+///    local loopback host (never a private LAN IP literal).
 ///
 /// # Errors
-/// - [`GovernanceError::LoopbackOnly`] (`HTTP 403`) if `peer_ip` is not loopback / container bridge.
+/// - [`GovernanceError::LoopbackOnly`] (`HTTP 403`) if `peer_ip` is not loopback (or host-only container bridge).
 /// - [`GovernanceError::HostNotAllowed`] (`HTTP 421`) if `Host` fails DNS-rebinding validation.
 /// - [`GovernanceError::OriginNotAllowed`] (`HTTP 403`) if `Origin` is present and not on the local allowlist.
 pub fn authorize_loopback_admin(
@@ -169,12 +176,11 @@ pub fn authorize_loopback_admin(
     host_header: Option<&str>,
     origin_header: Option<&str>,
 ) -> Result<LoopbackAdminCap, GovernanceError> {
-    // First apply general Host + peer guard, then enforce strict `allow_lan = false` host-only write rule.
-    if !is_allowed_http_peer(policy, peer_ip, policy.allow_lan_read) {
+    if !is_allowed_read_http_peer(policy, peer_ip) {
         return Err(GovernanceError::LoopbackOnly { peer: peer_ip });
     }
     validate_host_header(policy, host_header)?;
-    if !is_allowed_http_peer(policy, peer_ip, false) {
+    if !is_allowed_admin_http_peer(policy, peer_ip, host_header) {
         return Err(GovernanceError::LoopbackOnly { peer: peer_ip });
     }
     if let Some(origin_raw) = origin_header {
@@ -218,12 +224,12 @@ pub fn validate_display_fields_patch(
     Ok(())
 }
 
-fn is_allowed_http_peer(policy: &HttpAccessPolicy, peer_ip: IpAddr, allow_lan: bool) -> bool {
+fn is_allowed_read_http_peer(policy: &HttpAccessPolicy, peer_ip: IpAddr) -> bool {
     let ip = canonical_ip(peer_ip);
     if ip.is_loopback() {
         return true;
     }
-    if allow_lan && is_private_ip(ip) {
+    if policy.allow_lan_read && is_private_ip(ip) {
         return true;
     }
     if policy.in_container && IpCidr::CONTAINER_BRIDGE_V4.contains(ip) {
@@ -233,6 +239,35 @@ fn is_allowed_http_peer(policy: &HttpAccessPolicy, peer_ip: IpAddr, allow_lan: b
         .extra_allowed_networks
         .iter()
         .any(|net| net.contains(ip))
+}
+
+fn is_allowed_admin_http_peer(
+    policy: &HttpAccessPolicy,
+    peer_ip: IpAddr,
+    host_header: Option<&str>,
+) -> bool {
+    let ip = canonical_ip(peer_ip);
+    if ip.is_loopback() {
+        return true;
+    }
+    // Container bridge peers are permitted for admin PATCH ONLY when LAN sharing is NOT active
+    // (host port-publishing bound to 127.0.0.1) AND Host is an explicit loopback/docker-internal host.
+    if policy.in_container && !policy.allow_lan_read && IpCidr::CONTAINER_BRIDGE_V4.contains(ip) {
+        return is_strict_local_admin_host(policy.listen_port, host_header);
+    }
+    false
+}
+
+fn is_strict_local_admin_host(port: u16, host_header: Option<&str>) -> bool {
+    let host = host_header.unwrap_or("").trim().to_ascii_lowercase();
+    host == "127.0.0.1"
+        || host == format!("127.0.0.1:{port}")
+        || host == "localhost"
+        || host == format!("localhost:{port}")
+        || host == "[::1]"
+        || host == format!("[::1]:{port}")
+        || host == "host.docker.internal"
+        || host == format!("host.docker.internal:{port}")
 }
 
 fn is_private_ip(ip: IpAddr) -> bool {
@@ -249,7 +284,7 @@ fn validate_host_header(
     policy: &HttpAccessPolicy,
     host_header: Option<&str>,
 ) -> Result<(), GovernanceError> {
-    let host = host_header.unwrap_or("").trim();
+    let host = host_header.unwrap_or("").trim().to_ascii_lowercase();
     if host.is_empty() {
         return Err(GovernanceError::HostNotAllowed);
     }
@@ -269,20 +304,20 @@ fn validate_host_header(
         allowed.insert(format!("host.docker.internal:{port}"));
     }
     for extra in &policy.extra_allowed_hosts {
-        let trimmed = extra.trim();
+        let trimmed = extra.trim().to_ascii_lowercase();
         if !trimmed.is_empty() {
-            allowed.insert(trimmed.to_owned());
+            allowed.insert(trimmed.clone());
             if !trimmed.contains(':') {
                 allowed.insert(format!("{trimmed}:{port}"));
             }
         }
     }
 
-    if allowed.contains(host) {
+    if allowed.contains(&host) {
         return Ok(());
     }
 
-    if (policy.allow_lan_read || policy.bind_wildcard) && is_private_or_loopback_host_literal(host)
+    if (policy.allow_lan_read || policy.bind_wildcard) && is_private_or_loopback_host_literal(&host)
     {
         return Ok(());
     }

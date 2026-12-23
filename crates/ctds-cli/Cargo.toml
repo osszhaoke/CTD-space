@@ -17,7 +17,6 @@ workspace = true
 [features]
 default = []
 eight-sleep = ["ctds-connectors/eight-sleep"]
-sqlcipher = ["ctds-storage/sqlcipher"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -40,3 +39,4 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+zeroize = { workspace = true }

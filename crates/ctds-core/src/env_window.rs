@@ -190,7 +190,7 @@ pub fn build_environment_window(
     let provenance = cfg.source.mode.provenance();
     let stale_after_ms = i64::from(cfg.stale_after_s) * 1_000;
     let mut metrics_map = Map::with_capacity(PTDS_WINDOW_METRICS.len());
-    let mut max_rows_seen = 0usize;
+    let mut distinct_observed_ts = std::collections::BTreeSet::new();
     let mut any_provider_observed = false;
 
     for mid in PTDS_WINDOW_METRICS {
@@ -206,9 +206,6 @@ pub fn build_environment_window(
             )?,
             None => Vec::new(),
         };
-        if rows.len() > max_rows_seen {
-            max_rows_seen = rows.len();
-        }
 
         let mut observed_vals: Vec<(UtcTimestamp, f64)> = Vec::new();
         let mut excluded_count = 0usize;
@@ -217,7 +214,11 @@ pub fn build_environment_window(
                 any_provider_observed = true;
             }
             match row.reading.observed_value() {
-                Some(fin) => observed_vals.push((row.time.effective_at(), fin.get())),
+                Some(fin) => {
+                    let eff = row.time.effective_at();
+                    distinct_observed_ts.insert(eff);
+                    observed_vals.push((eff, fin.get()));
+                }
                 None => excluded_count = excluded_count.saturating_add(1),
             }
         }
@@ -264,6 +265,8 @@ pub fn build_environment_window(
         SouthboundProtocol::Mqtt => AG_MQTT_MAPPING_VERSION,
     };
 
+    let observed_total = distinct_observed_ts.len();
+
     Ok(EnvWindowDto {
         contract_version: ENV_WINDOW_CONTRACT_VERSION,
         server_time: now.to_rfc3339_millis_z(),
@@ -284,12 +287,12 @@ pub fn build_environment_window(
         stale_after_s: cfg.stale_after_s,
         min_samples: ENV_WINDOW_MIN_SAMPLES,
         collection: EnvWindowCollectionDto {
-            state: if max_rows_seen > 0 {
+            state: if observed_total > 0 {
                 "CONNECTED"
             } else {
                 "NO_DATA"
             },
-            samples_total: max_rows_seen,
+            samples_total: observed_total,
         },
         metrics: metrics_map,
     })

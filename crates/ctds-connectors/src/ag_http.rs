@@ -236,12 +236,25 @@ pub async fn poll_ag_local_http_once(
         });
     };
     let endpoint = validate_ag_local_http_base_url(base_url)?;
+    let parsed_endpoint =
+        reqwest::Url::parse(&endpoint).map_err(|_| ConnectorError::InvalidConfig {
+            reason: "local AirGradient endpoint failed strict URL parsing",
+        })?;
+    if parsed_endpoint.scheme() != "http"
+        || !parsed_endpoint.username().is_empty()
+        || parsed_endpoint.password().is_some()
+        || parsed_endpoint.as_str().contains('\\')
+    {
+        return Err(ConnectorError::InvalidConfig {
+            reason: "local AirGradient endpoint violated HTTP URL authority invariants",
+        });
+    }
     let provenance = cfg.source.mode.provenance();
     let started_at = clock.now_utc();
     let attempt_id = next_attempt_id("ag-http", started_at)?;
 
     let send_res = client
-        .get(&endpoint)
+        .get(parsed_endpoint)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await;

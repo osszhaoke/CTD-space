@@ -313,7 +313,11 @@ impl<'de> Deserialize<'de> for UtcTimestamp {
 }
 
 /// Pure lexical validator ensuring an Eight Sleep endpoint uses `https://` on official `*.8slp.net`
-/// or `8slp.net` without embedded userinfo credentials, whitespace, query, or fragment.
+/// or `8slp.net` without embedded userinfo credentials, backslashes, percent-encoding in host,
+/// whitespace, query, or fragment.
+///
+/// Rejects WHATWG special-scheme backslash authority confusion (`https://evil.example\.8slp.net`)
+/// so downstream `reqwest::Url` parsing always resolves to the exact same `*.8slp.net` host.
 #[must_use]
 pub fn is_official_8slp_https_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
@@ -322,26 +326,35 @@ pub fn is_official_8slp_https_url(url: &str) -> bool {
     if rest.is_empty()
         || rest
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'))
     {
         return false;
     }
     let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
         return false;
     }
-    let host = extract_host_without_port(authority);
-    let Some(host) = host else {
+    let Some(host) = extract_host_without_port(authority) else {
         return false;
     };
+    if !is_strict_dns_hostname(host) {
+        return false;
+    }
     let lower = host.to_ascii_lowercase();
     lower == "8slp.net" || (lower.ends_with(".8slp.net") && lower.len() > ".8slp.net".len())
 }
 
 /// Pure lexical validator for the AirGradient Cloud base URL (`https://api.airgradient.com`,
-/// or `http://127.0.0.1[:port]` / `http://[::1][:port]` when `allow_loopback_sandbox` is enabled).
+/// or `http://127.0.0.1[:port]` / `http://[::1][:port]` / `http://localhost[:port]` when
+/// `allow_loopback_sandbox` is enabled).
 #[must_use]
 pub fn is_allowed_ag_cloud_base_url(url: &str, allow_loopback_sandbox: bool) -> bool {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '%'))
+    {
+        return false;
+    }
     let trimmed = url.trim_end_matches('/');
     if trimmed == "https://api.airgradient.com" {
         return true;
@@ -361,19 +374,21 @@ pub fn is_allowed_ag_cloud_base_url(url: &str, allow_loopback_sandbox: bool) -> 
     }
 }
 
-/// Validates a local AirGradient HTTP device `base_url` (`http://host[:port]` with no path/query/credentials)
-/// and returns the normalized `http://host[:port]/measures/current` endpoint string.
+/// Validates a local AirGradient HTTP device `base_url` (`http://host[:port]` with no path/query/credentials,
+/// strictly restricted to LAN/loopback/local-domain hosts and rejecting WHATWG `\` authority confusion
+/// or cloud metadata `169.254.169.254` SSRF) and returns normalized `http://host[:port]/measures/current`.
 ///
 /// # Errors
-/// Returns [`TypesError::DisallowedUrl`] if the scheme is not `http`, credentials/path/query/fragment
-/// are present, or the authority/port is malformed.
+/// Returns [`TypesError::DisallowedUrl`] if the scheme is not `http`, credentials/path/query/fragment/backslash
+/// are present, the authority/port is malformed, or the host is a public WAN / cloud metadata target.
 pub fn validate_ag_local_http_base_url(base_url: &str) -> Result<String, TypesError> {
     if base_url
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '%'))
     {
         return Err(TypesError::DisallowedUrl {
-            reason: "base_url must not contain whitespace or control characters",
+            reason:
+                "base_url must not contain whitespace, control, backslash, or percent characters",
         });
     }
     let Some(rest) = base_url.strip_prefix("http://") else {
@@ -403,12 +418,112 @@ pub fn validate_ag_local_http_base_url(base_url: &str) -> Result<String, TypesEr
             reason: "base_url must have a valid host and must not carry credentials",
         });
     }
-    if extract_host_without_port(authority).is_none() {
+    let Some(host) = extract_host_without_port(authority) else {
         return Err(TypesError::DisallowedUrl {
             reason: "base_url host or port is invalid",
         });
+    };
+    if !is_allowed_ag_local_http_host(host) {
+        return Err(TypesError::DisallowedUrl {
+            reason: "base_url host must be a private LAN, loopback, or local mDNS/container host",
+        });
     }
     Ok(format!("http://{authority}/measures/current"))
+}
+
+fn is_strict_dns_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    let mut has_alpha = false;
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        if label.bytes().any(|b| b.is_ascii_alphabetic()) {
+            has_alpha = true;
+        }
+    }
+    has_alpha
+}
+
+fn is_allowed_ag_local_http_host(host: &str) -> bool {
+    use std::net::IpAddr;
+
+    if let Some(inner_v6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let Ok(v6) = inner_v6.parse::<std::net::Ipv6Addr>() else {
+            return false;
+        };
+        if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+            return is_allowed_local_ag_ipv4(mapped_v4);
+        }
+        if v6.is_unspecified() || v6.is_multicast() {
+            return false;
+        }
+        let segs = v6.segments();
+        if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+            return false;
+        }
+        let seg0 = segs[0];
+        let is_ula = (seg0 & 0xfe00) == 0xfc00;
+        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+        return v6.is_loopback() || is_ula || is_link_local;
+    }
+
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        let Ok(IpAddr::V4(v4)) = host.parse::<IpAddr>() else {
+            return false;
+        };
+        return is_allowed_local_ag_ipv4(v4);
+    }
+
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+    }
+    let lower = host.to_ascii_lowercase();
+    if !lower.contains('.') {
+        return true;
+    }
+    lower.ends_with(".local")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home")
+        || lower.ends_with(".arpa")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".localhost")
+}
+
+fn is_allowed_local_ag_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
+        return false;
+    }
+    if v4 == std::net::Ipv4Addr::new(169, 254, 169, 254) {
+        return false;
+    }
+    let oct = v4.octets();
+    let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+    let is_doc_placeholder = (oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
+        || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+        || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113);
+    v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat || is_doc_placeholder
 }
 
 fn extract_host_without_port(authority: &str) -> Option<&str> {

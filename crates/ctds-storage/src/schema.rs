@@ -11,6 +11,9 @@ pub const STORE_SCHEMA_VERSION: &str = "ctds.c01.store/0.1.0";
 /// Additive evidence-chain extension version (`meta.evidence_chain_version`).
 pub const EVIDENCE_CHAIN_META_VERSION: &str = "ctds.evidence-chain/0.2.0";
 
+/// `meta` watermark key recording the first `evidence_chain.seq` linked in `evidence_observation_link`.
+pub const META_EVIDENCE_LINK_MIN_SEQ: &str = "evidence_obs_link_min_seq";
+
 /// Unified SQL effective timestamp expression (`[AMBIGUITY-07] = A`: `provider_observed_at` always
 /// takes precedence over `gateway_received_at` when non-null across all metric domains).
 pub const SQL_EFFECTIVE_TIME_EXPR: &str = "COALESCE(provider_observed_at, gateway_received_at)";
@@ -50,6 +53,12 @@ CREATE INDEX IF NOT EXISTS ix_attempt_src_time ON ingestion_attempt(source_id, r
 CREATE INDEX IF NOT EXISTS ix_attempt_src_prov_time ON ingestion_attempt(
   source_id,
   data_provenance,
+  request_started_at
+);
+CREATE INDEX IF NOT EXISTS ix_attempt_src_prov_outcome_time ON ingestion_attempt(
+  source_id,
+  data_provenance,
+  outcome,
   request_started_at
 );
 
@@ -95,6 +104,20 @@ CREATE INDEX IF NOT EXISTS ix_obs_src_prov_status_metric ON observation(
   value_status,
   metric_id
 );
+CREATE INDEX IF NOT EXISTS ix_obs_room_src_metric_prov_time ON observation(
+  room_id,
+  source_id,
+  metric_id,
+  data_provenance,
+  COALESCE(provider_observed_at, gateway_received_at)
+);
+CREATE INDEX IF NOT EXISTS ix_obs_room_metric_prov_status_rxtime ON observation(
+  room_id,
+  metric_id,
+  data_provenance,
+  value_status,
+  gateway_received_at
+);
 
 CREATE TABLE IF NOT EXISTS display_settings (
   room_id TEXT NOT NULL,
@@ -122,6 +145,13 @@ CREATE TABLE IF NOT EXISTS evidence_chain (
   ed25519_signature_hex TEXT
 );
 
+CREATE TABLE IF NOT EXISTS evidence_observation_link (
+  seq INTEGER NOT NULL,
+  ord INTEGER NOT NULL,
+  event_id TEXT NOT NULL,
+  PRIMARY KEY (seq, ord)
+);
+
 CREATE TRIGGER IF NOT EXISTS no_update_observation BEFORE UPDATE ON observation
   BEGIN SELECT RAISE(ABORT, 'APPEND_ONLY'); END;
 CREATE TRIGGER IF NOT EXISTS no_delete_observation BEFORE DELETE ON observation
@@ -135,6 +165,11 @@ CREATE TRIGGER IF NOT EXISTS no_delete_attempt BEFORE DELETE ON ingestion_attemp
 CREATE TRIGGER IF NOT EXISTS no_update_evidence_chain BEFORE UPDATE ON evidence_chain
   BEGIN SELECT RAISE(ABORT, 'APPEND_ONLY'); END;
 CREATE TRIGGER IF NOT EXISTS no_delete_evidence_chain BEFORE DELETE ON evidence_chain
+  BEGIN SELECT RAISE(ABORT, 'APPEND_ONLY'); END;
+
+CREATE TRIGGER IF NOT EXISTS no_update_evidence_obs_link BEFORE UPDATE ON evidence_observation_link
+  BEGIN SELECT RAISE(ABORT, 'APPEND_ONLY'); END;
+CREATE TRIGGER IF NOT EXISTS no_delete_evidence_obs_link BEFORE DELETE ON evidence_observation_link
   BEGIN SELECT RAISE(ABORT, 'APPEND_ONLY'); END;
 ";
 

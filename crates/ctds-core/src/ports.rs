@@ -41,6 +41,21 @@ impl Serialize for TimeSeriesPoint {
     }
 }
 
+/// Pre-summarized time-series result allowing storage engines to stream large multi-year histories
+/// in `O(max_points)` bounded memory without materializing every raw row in RAM.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SummarizedSeries {
+    /// Total count of `OBSERVED` rows in the window prior to downsampling.
+    pub total_count: usize,
+    /// Exact minimum value across all raw `OBSERVED` rows in the window.
+    pub min_value: Option<f64>,
+    /// Exact maximum value across all raw `OBSERVED` rows in the window.
+    pub max_value: Option<f64>,
+    /// Exact arithmetic mean across all raw `OBSERVED` rows in the window.
+    pub avg_value: Option<f64>,
+    /// Peak-preserving Min-Max downsampled `[t, value]` vertices (`<= max_points`).
+    pub points: Vec<TimeSeriesPoint>,
+}
 /// Summary count and time span of stored `OBSERVED` points for a `(room_id, metric_id, provenance)` tuple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SeriesBounds {
@@ -179,6 +194,57 @@ pub trait ReadOnlyStore: Send + Sync {
         provenance: DataProvenance,
     ) -> Result<SeriesBounds, CoreError>;
 
+    /// Streams `OBSERVED` points with `effective_at >= since`, returning exact full-window summary
+    /// statistics and peak-preserving Min-Max downsampled vertices (`<= max_points`).
+    ///
+    /// Storage adapters may override this to stream rows in `O(max_points)` memory; the default
+    /// implementation delegates to [`Self::series`] + [`crate::downsample::downsample_minmax`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on storage failure.
+    fn series_summarized_minmax(
+        &self,
+        room_id: &RoomId,
+        metric: MetricId,
+        since: UtcTimestamp,
+        max_points: usize,
+        provenance: DataProvenance,
+    ) -> Result<SummarizedSeries, CoreError> {
+        let raw = self.series(room_id, metric, since, None, None, provenance)?;
+        if raw.is_empty() {
+            return Ok(SummarizedSeries {
+                total_count: 0,
+                min_value: None,
+                max_value: None,
+                avg_value: None,
+                points: Vec::new(),
+            });
+        }
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        let mut sum = 0.0_f64;
+        for p in &raw {
+            let v = p.value.get();
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+            sum += v;
+        }
+        let total_count = raw.len();
+        let avg_v = sum / (total_count as f64);
+        let points = crate::downsample::downsample_minmax(&raw, max_points);
+        Ok(SummarizedSeries {
+            total_count,
+            min_value: Some(min_v),
+            max_value: Some(max_v),
+            avg_value: Some(avg_v),
+            points,
+        })
+    }
+
     /// Fetches all observation rows (both `OBSERVED` and non-`OBSERVED`) for `(room_id, source_id, metric, provenance)`
     /// inside half-open UTC interval `[start_inclusive, end_exclusive)` ordered by `effective_at ASC`.
     ///
@@ -289,6 +355,17 @@ impl<T: ReadOnlyStore + ?Sized> ReadOnlyStore for std::sync::Arc<T> {
         (**self).series_bounds(room_id, metric, provenance)
     }
 
+    fn series_summarized_minmax(
+        &self,
+        room_id: &RoomId,
+        metric: MetricId,
+        since: UtcTimestamp,
+        max_points: usize,
+        provenance: DataProvenance,
+    ) -> Result<SummarizedSeries, CoreError> {
+        (**self).series_summarized_minmax(room_id, metric, since, max_points, provenance)
+    }
+
     fn window_observations(
         &self,
         room_id: &RoomId,
@@ -381,6 +458,13 @@ pub trait LedgerWriter: Send + Sync {
     /// # Errors
     /// Returns [`CoreError`] on write failure.
     fn set_meta(&self, key: String, value: String) -> Result<(), CoreError>;
+
+    /// Atomically increments a decimal `u64` counter in `meta` inside the single-writer transaction
+    /// and returns the updated counter value (eliminating cross-task read-modify-write races).
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on write failure.
+    fn increment_meta_u64(&self, key: String, delta: u64) -> Result<u64, CoreError>;
 }
 
 /// Loopback-only administrative display settings write port.

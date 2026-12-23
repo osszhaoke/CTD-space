@@ -5,8 +5,8 @@
 //! eliminates `SQLITE_BUSY` write contention across concurrent connectors while committing
 //! `(observations + ingestion_attempt + evidence_chain)` in one atomic `BEGIN IMMEDIATE` transaction.
 
-use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -21,10 +21,27 @@ use ctds_types::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+use crate::config_fs::enforce_and_verify_0600;
 use crate::error::StorageError;
-use crate::schema::initialize_writable_connection;
+use crate::reader_pool::hydrate_observation_row;
+use crate::schema::{initialize_writable_connection, META_EVIDENCE_LINK_MIN_SEQ};
 
 const WRITER_QUEUE_CAPACITY: usize = 256;
+
+/// Protects Tokio's multi-threaded async worker pool whenever synchronous SQLite channel or file
+/// operations are invoked from inside an async task, while remaining panic-free on single-threaded
+/// `#[tokio::test]` runtimes and plain OS threads.
+pub(crate) fn run_in_place_if_multithread<T, F>(op: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(op);
+        }
+    }
+    op()
+}
 
 enum WriterCommand {
     UpsertSource {
@@ -47,6 +64,11 @@ enum WriterCommand {
         key: String,
         value: String,
         reply: mpsc::Sender<Result<(), StorageError>>,
+    },
+    IncrementMetaU64 {
+        key: String,
+        delta: u64,
+        reply: mpsc::Sender<Result<u64, StorageError>>,
     },
     SaveDisplaySettings {
         room_id: RoomId,
@@ -91,8 +113,10 @@ impl SqliteWriterHandle {
             }
         }
         if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|source| StorageError::Io {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                let mut builder = DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(parent).map_err(|source| StorageError::Io {
                     path: parent.to_path_buf(),
                     source,
                 })?;
@@ -101,6 +125,7 @@ impl SqliteWriterHandle {
 
         let conn = Connection::open(&path)?;
         let _ = fs::set_permissions(&path, Permissions::from_mode(0o600));
+        enforce_and_verify_0600(&path)?;
         initialize_writable_connection(&conn, false)?;
         Ok(Self::spawn_from_connection(conn, signer))
     }
@@ -154,6 +179,9 @@ impl SqliteWriterHandle {
                     WriterCommand::SetMeta { key, value, reply } => {
                         let _ = reply.send(exec_set_meta(&mut conn, &key, &value));
                     }
+                    WriterCommand::IncrementMetaU64 { key, delta, reply } => {
+                        let _ = reply.send(exec_increment_meta_u64(&mut conn, &key, delta));
+                    }
                     WriterCommand::SaveDisplaySettings {
                         room_id,
                         fields,
@@ -203,17 +231,19 @@ impl SqliteWriterHandle {
 
 impl LedgerWriter for SqliteWriterHandle {
     fn upsert_source(&self, reg: SourceRegistration) -> Result<(), CoreError> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(WriterCommand::UpsertSource {
-                reg,
-                reply: reply_tx,
-            })
-            .map_err(|_| StorageError::WriterActorClosed)?;
-        reply_rx
-            .recv()
-            .map_err(|_| StorageError::WriterActorClosed)?
-            .map_err(CoreError::from)
+        run_in_place_if_multithread(|| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            self.tx
+                .send(WriterCommand::UpsertSource {
+                    reg,
+                    reply: reply_tx,
+                })
+                .map_err(|_| StorageError::WriterActorClosed)?;
+            reply_rx
+                .recv()
+                .map_err(|_| StorageError::WriterActorClosed)?
+                .map_err(CoreError::from)
+        })
     }
 
     fn set_source_status(
@@ -222,19 +252,21 @@ impl LedgerWriter for SqliteWriterHandle {
         status: SourceDbStatus,
         updated_at: UtcTimestamp,
     ) -> Result<(), CoreError> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(WriterCommand::SetSourceStatus {
-                source_id: source_id.clone(),
-                status,
-                updated_at,
-                reply: reply_tx,
-            })
-            .map_err(|_| StorageError::WriterActorClosed)?;
-        reply_rx
-            .recv()
-            .map_err(|_| StorageError::WriterActorClosed)?
-            .map_err(CoreError::from)
+        run_in_place_if_multithread(|| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            self.tx
+                .send(WriterCommand::SetSourceStatus {
+                    source_id: source_id.clone(),
+                    status,
+                    updated_at,
+                    reply: reply_tx,
+                })
+                .map_err(|_| StorageError::WriterActorClosed)?;
+            reply_rx
+                .recv()
+                .map_err(|_| StorageError::WriterActorClosed)?
+                .map_err(CoreError::from)
+        })
     }
 
     fn append_attempt_batch(
@@ -243,34 +275,55 @@ impl LedgerWriter for SqliteWriterHandle {
         observations: Vec<ObservationRecord>,
         payload_jcs_hash: Option<Sha256Digest>,
     ) -> Result<AppendReceipt, CoreError> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(WriterCommand::AppendAttemptBatch {
-                attempt,
-                observations,
-                payload_jcs_hash,
-                reply: reply_tx,
-            })
-            .map_err(|_| StorageError::WriterActorClosed)?;
-        reply_rx
-            .recv()
-            .map_err(|_| StorageError::WriterActorClosed)?
-            .map_err(CoreError::from)
+        run_in_place_if_multithread(|| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            self.tx
+                .send(WriterCommand::AppendAttemptBatch {
+                    attempt,
+                    observations,
+                    payload_jcs_hash,
+                    reply: reply_tx,
+                })
+                .map_err(|_| StorageError::WriterActorClosed)?;
+            reply_rx
+                .recv()
+                .map_err(|_| StorageError::WriterActorClosed)?
+                .map_err(CoreError::from)
+        })
     }
 
     fn set_meta(&self, key: String, value: String) -> Result<(), CoreError> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(WriterCommand::SetMeta {
-                key,
-                value,
-                reply: reply_tx,
-            })
-            .map_err(|_| StorageError::WriterActorClosed)?;
-        reply_rx
-            .recv()
-            .map_err(|_| StorageError::WriterActorClosed)?
-            .map_err(CoreError::from)
+        run_in_place_if_multithread(|| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            self.tx
+                .send(WriterCommand::SetMeta {
+                    key,
+                    value,
+                    reply: reply_tx,
+                })
+                .map_err(|_| StorageError::WriterActorClosed)?;
+            reply_rx
+                .recv()
+                .map_err(|_| StorageError::WriterActorClosed)?
+                .map_err(CoreError::from)
+        })
+    }
+
+    fn increment_meta_u64(&self, key: String, delta: u64) -> Result<u64, CoreError> {
+        run_in_place_if_multithread(|| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            self.tx
+                .send(WriterCommand::IncrementMetaU64 {
+                    key,
+                    delta,
+                    reply: reply_tx,
+                })
+                .map_err(|_| StorageError::WriterActorClosed)?;
+            reply_rx
+                .recv()
+                .map_err(|_| StorageError::WriterActorClosed)?
+                .map_err(CoreError::from)
+        })
     }
 }
 
@@ -283,19 +336,21 @@ impl AdminSettingsWriter for SqliteWriterHandle {
         updated_at: UtcTimestamp,
     ) -> Result<u32, CoreError> {
         validate_display_fields_patch(&fields)?;
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(WriterCommand::SaveDisplaySettings {
-                room_id: room_id.clone(),
-                fields,
-                updated_at,
-                reply: reply_tx,
-            })
-            .map_err(|_| StorageError::WriterActorClosed)?;
-        reply_rx
-            .recv()
-            .map_err(|_| StorageError::WriterActorClosed)?
-            .map_err(CoreError::from)
+        run_in_place_if_multithread(|| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            self.tx
+                .send(WriterCommand::SaveDisplaySettings {
+                    room_id: room_id.clone(),
+                    fields,
+                    updated_at,
+                    reply: reply_tx,
+                })
+                .map_err(|_| StorageError::WriterActorClosed)?;
+            reply_rx
+                .recv()
+                .map_err(|_| StorageError::WriterActorClosed)?
+                .map_err(CoreError::from)
+        })
     }
 }
 
@@ -359,7 +414,18 @@ fn exec_append_attempt_batch(
 ) -> Result<AppendReceipt, StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+    // Fast idempotent short-circuit when the exact same attempt_id was already committed.
+    if let Some(existing) = query_evidence_entry_by_attempt(&tx, &attempt.attempt_id)? {
+        tx.commit()?;
+        return Ok(AppendReceipt {
+            attempt_id: attempt.attempt_id.clone(),
+            observations_inserted: 0,
+            evidence_entry: existing,
+        });
+    }
+
     let mut written: u32 = 0;
+    let mut persisted_observations: Vec<ObservationRecord> = Vec::with_capacity(observations.len());
     {
         let mut obs_stmt = tx.prepare_cached(
             "INSERT INTO observation (
@@ -368,6 +434,12 @@ fn exec_append_attempt_batch(
                data_provenance, source_event_identity, revision
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(event_id) DO NOTHING",
+        )?;
+        let mut fetch_existing_stmt = tx.prepare_cached(
+            "SELECT event_id, source_id, room_id, metric_id, value_status, value, unit,
+                    provider_observed_at, gateway_received_at, time_basis, mapping_version,
+                    data_provenance, source_event_identity, revision
+             FROM observation WHERE event_id=?1",
         )?;
         for obs in observations {
             // Enforce new writes use full 64-hex natural-key SHA-256 EventIds
@@ -399,7 +471,17 @@ fn exec_append_attempt_batch(
                 obs.source_event_identity,
                 i64::from(obs.revision),
             ])?;
-            written = written.saturating_add(u32::try_from(changed).unwrap_or(0));
+            if changed > 0 {
+                written = written.saturating_add(u32::try_from(changed).unwrap_or(0));
+                persisted_observations.push(obs.clone());
+            } else {
+                // `ON CONFLICT(event_id) DO NOTHING`: hash the exact persisted row in `observation`
+                // rather than the discarded in-memory struct so `observations_root_hash` is 100%
+                // reconstructible from SQLite (`RT-02`).
+                let stored = fetch_existing_stmt
+                    .query_row([obs.event_id.as_str()], hydrate_observation_row)?;
+                persisted_observations.push(stored);
+            }
         }
     }
 
@@ -430,7 +512,6 @@ fn exec_append_attempt_batch(
     )?;
 
     if att_inserted == 0 {
-        // Re-recording the exact same attempt_id is an idempotent no-op: return existing chain entry.
         if let Some(existing) = query_evidence_entry_by_attempt(&tx, &attempt.attempt_id)? {
             tx.commit()?;
             return Ok(AppendReceipt {
@@ -464,20 +545,21 @@ fn exec_append_attempt_batch(
         prev_seq,
         prev_hash,
         attempt,
-        observations,
+        &persisted_observations,
         payload_jcs_hash,
         recorded_at,
         signer,
     )?;
 
     let sig_hex = entry.ed25519_signature.map(hex::encode);
+    let seq_i64 = i64::try_from(entry.seq).unwrap_or(i64::MAX);
     tx.execute(
         "INSERT INTO evidence_chain (
            seq, prev_entry_hash, attempt_id, source_id, data_provenance, recorded_at,
            outcome, payload_jcs_hash, observations_root_hash, entry_hash, ed25519_signature_hex
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
-            i64::try_from(entry.seq).unwrap_or(i64::MAX),
+            seq_i64,
             entry.prev_entry_hash.to_hex(),
             entry.attempt_id.as_str(),
             entry.source_id.as_str(),
@@ -490,6 +572,21 @@ fn exec_append_attempt_batch(
             sig_hex,
         ],
     )?;
+
+    tx.execute(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES (?1, ?2)",
+        params![META_EVIDENCE_LINK_MIN_SEQ, entry.seq.to_string()],
+    )?;
+
+    if !persisted_observations.is_empty() {
+        let mut link_stmt = tx.prepare_cached(
+            "INSERT INTO evidence_observation_link(seq, ord, event_id) VALUES (?1, ?2, ?3)",
+        )?;
+        for (ord, p_obs) in persisted_observations.iter().enumerate() {
+            let ord_i64 = i64::try_from(ord).unwrap_or(i64::MAX);
+            link_stmt.execute(params![seq_i64, ord_i64, p_obs.event_id.as_str()])?;
+        }
+    }
 
     tx.commit()?;
     Ok(AppendReceipt {
@@ -581,6 +678,25 @@ fn exec_set_meta(conn: &mut Connection, key: &str, value: &str) -> Result<(), St
     )?;
     tx.commit()?;
     Ok(())
+}
+
+fn exec_increment_meta_u64(
+    conn: &mut Connection,
+    key: &str,
+    delta: u64,
+) -> Result<u64, StorageError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing: Option<String> = tx
+        .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+        .optional()?;
+    let prev = existing.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let updated = prev.saturating_add(delta);
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, updated.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(updated)
 }
 
 fn exec_save_display_settings(

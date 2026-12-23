@@ -430,6 +430,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -522,10 +523,13 @@ dependencies = [
  "hex",
  "libc",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

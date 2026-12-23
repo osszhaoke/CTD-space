@@ -326,6 +326,27 @@ impl AirGradientCloudClient {
                 reason: "disallowed cloud_api_base_url",
             });
         }
+        let parsed =
+            reqwest::Url::parse(&clean_base).map_err(|_| ConnectorError::InvalidConfig {
+                reason: "invalid cloud_api_base_url",
+            })?;
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.as_str().contains('\\')
+        {
+            return Err(ConnectorError::InvalidConfig {
+                reason: "disallowed credentials or backslash in cloud_api_base_url",
+            });
+        }
+        if !sandbox_mode
+            && (parsed.scheme() != "https"
+                || parsed.host_str() != Some("api.airgradient.com")
+                || parsed.port().is_some())
+        {
+            return Err(ConnectorError::InvalidConfig {
+                reason: "cloud_api_base_url must resolve strictly to https://api.airgradient.com",
+            });
+        }
         let loc_str = location_id.to_string();
         let scope_hash = ScopeHash12::derive("ag-cloud-loc", &loc_str);
         Ok(Self {
@@ -603,12 +624,10 @@ pub async fn ingest_cloud_window(
     let receipt = writer.append_attempt_batch(attempt, all_observations, Some(page_sha))?;
 
     if receipt.observations_inserted > 0 {
-        let prev_total = reader
-            .get_meta(META_TOTAL_WRITTEN)?
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let new_total = prev_total.saturating_add(u64::from(receipt.observations_inserted));
-        writer.set_meta(META_TOTAL_WRITTEN.to_owned(), new_total.to_string())?;
+        writer.increment_meta_u64(
+            META_TOTAL_WRITTEN.to_owned(),
+            u64::from(receipt.observations_inserted),
+        )?;
     }
 
     Ok(CloudWindowSummary {

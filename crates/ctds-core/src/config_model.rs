@@ -690,6 +690,14 @@ fn validate_mqtt_listen_host(host: &str) -> Result<(), CoreError> {
 }
 
 fn validate_mqtt_broker_url(url: &str) -> Result<(), CoreError> {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '%'))
+    {
+        return Err(cfg_err(
+            "mqtt_broker_url must not contain whitespace, control, backslash, or percent characters",
+        ));
+    }
     let Some(rest) = url.strip_prefix("mqtt://") else {
         return Err(cfg_err("mqtt_broker_url must start with mqtt://"));
     };

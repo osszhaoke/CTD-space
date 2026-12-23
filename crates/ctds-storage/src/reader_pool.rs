@@ -12,8 +12,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use ctds_core::{CoreError, LedgerCounts, ReadOnlyStore, SeriesBounds, TimeSeriesPoint};
-use ctds_ledger::EvidenceChainEntry;
+use ctds_core::{
+    CoreError, LedgerCounts, ReadOnlyStore, SeriesBounds, SummarizedSeries, TimeSeriesPoint,
+};
+use ctds_ledger::{
+    compute_observations_root_hash, verify_evidence_chain, EvidenceChainEntry, LedgerError,
+    Sha256Digest,
+};
 use ctds_types::{
     AttemptId, BindingRevision, DataProvenance, DisplayFieldSetting, DisplayOrder, EventId,
     FiniteF64, IngestionAttemptRecord, MetricId, ObservationRecord, ObservationTime, RoomId,
@@ -21,10 +26,32 @@ use ctds_types::{
     ALL_AG_METRICS,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
-use crate::schema::{table_exists, LEDGER_DDL, SQL_EFFECTIVE_TIME_EXPR};
-use crate::writer_actor::hydrate_evidence_row;
+use crate::schema::{
+    table_exists, LEDGER_DDL, META_EVIDENCE_LINK_MIN_SEQ, SQL_EFFECTIVE_TIME_EXPR,
+};
+use crate::writer_actor::{hydrate_evidence_row, run_in_place_if_multithread};
+
+/// End-to-end cryptographic and cross-table verification summary returned by
+/// [`SqliteReaderPool::verify_full_ledger`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerVerificationReport {
+    /// Total `evidence_chain` entries cryptographically verified (`seq = 1..=N`).
+    pub entries_verified: usize,
+    /// Number of `ingestion_attempt` rows cross-verified against `evidence_chain`.
+    pub cross_table_attempts_verified: usize,
+    /// Number of `evidence_chain` entries whose `observations_root_hash` was recomputed directly
+    /// from persisted `observation` rows via `evidence_observation_link` (or empty-set root proof).
+    pub cross_table_obs_batches_verified: usize,
+    /// Minimum `seq` onward covered by `evidence_observation_link` watermark (`None` on legacy unlinked DBs).
+    pub min_obs_linked_seq: Option<u64>,
+    /// Hex digest of the chain head (`seq = N`), if non-empty.
+    pub head_entry_hash: Option<String>,
+    /// Whether Ed25519 signatures were cryptographically verified against an explicit public key.
+    pub signature_verified: bool,
+}
 
 /// Read-only opening discipline for [`SqliteReaderPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,17 +63,14 @@ pub enum SqliteReadMode {
 }
 
 #[derive(Clone)]
-enum PoolTarget {
-    File {
-        canonical_path: PathBuf,
-        mode: SqliteReadMode,
-    },
-    EmptyInMemoryFallback,
+struct LazyFileTarget {
+    raw_path: PathBuf,
+    mode: SqliteReadMode,
 }
 
 /// Bounded read-only SQLite connection pool implementing [`ReadOnlyStore`].
 pub struct SqliteReaderPool {
-    target: PoolTarget,
+    target: LazyFileTarget,
     max_idle: usize,
     idle: Mutex<Vec<Connection>>,
 }
@@ -63,53 +87,46 @@ impl SqliteReaderPool {
     /// Opens a read-only pool over `db_path`.
     ///
     /// If `db_path` does not exist yet (e.g. cold-start read-only preview before first daemon write),
-    /// falls back cleanly to an empty schema-initialized in-memory read-only handle (`store.py:72-76` parity)
-    /// without creating any file on disk.
+    /// serves temporary schema-initialized in-memory reads without creating any file on disk, and
+    /// automatically transitions to pooling real file connections once `db_path` appears on disk
+    /// (`RT-07` fix: never locks permanently into an empty `:memory:` pool).
     ///
     /// # Errors
-    /// Returns [`StorageError`] if `db_path` is a symlink or opening the first read connection fails.
+    /// Returns [`StorageError`] if `db_path` is a symlink or opening an existing database fails.
     pub fn open(
         db_path: impl AsRef<Path>,
         mode: SqliteReadMode,
         max_idle: usize,
     ) -> Result<Self, StorageError> {
-        let raw_path = db_path.as_ref();
-        let target = match fs::symlink_metadata(raw_path) {
+        let raw_path = db_path.as_ref().to_path_buf();
+        let exists_on_open = match fs::symlink_metadata(&raw_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(StorageError::SymlinkOrSpecialFileRejected {
-                        path: raw_path.to_path_buf(),
-                    });
+                    return Err(StorageError::SymlinkOrSpecialFileRejected { path: raw_path });
                 }
-                let canonical_path =
-                    fs::canonicalize(raw_path).map_err(|source| StorageError::Io {
-                        path: raw_path.to_path_buf(),
-                        source,
-                    })?;
-                PoolTarget::File {
-                    canonical_path,
-                    mode,
-                }
+                true
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                PoolTarget::EmptyInMemoryFallback
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(source) => {
                 return Err(StorageError::Io {
-                    path: raw_path.to_path_buf(),
+                    path: raw_path,
                     source,
                 });
             }
         };
 
         let pool = Self {
-            target,
+            target: LazyFileTarget { raw_path, mode },
             max_idle: max_idle.max(1),
             idle: Mutex::new(Vec::with_capacity(max_idle.max(1))),
         };
-        // Eagerly open and return 1 connection to fail fast on corrupt/unreadable files.
-        let conn = pool.open_fresh_connection()?;
-        pool.checkin(conn);
+        if exists_on_open {
+            // Eagerly open and pool 1 connection to fail fast on corrupt/unreadable files.
+            let (conn, poolable) = pool.open_fresh_connection()?;
+            if poolable {
+                pool.checkin(conn);
+            }
+        }
         Ok(pool)
     }
 
@@ -119,61 +136,231 @@ impl SqliteReaderPool {
     /// # Errors
     /// Returns [`StorageError`] on SQLite read or digest hydration failure.
     pub fn read_evidence_chain(&self) -> Result<Vec<EvidenceChainEntry>, StorageError> {
+        self.with_conn(read_evidence_chain_on_conn)
+    }
+
+    /// Cryptographically verifies `evidence_chain` (contiguity, `prev_entry_hash`, JCS `entry_hash`,
+    /// and optional Ed25519 signatures) **AND** cross-verifies persisted `ingestion_attempt` and
+    /// `observation` rows so direct SQLite table tampering or row deletion is caught (`RT-02`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Ledger`] (`SequenceDiscontinuity`, `BrokenHashChain`,
+    /// `EntryHashMismatch`, `InvalidSignature`, or `CrossTableMismatch`) on the first violation.
+    pub fn verify_full_ledger(
+        &self,
+        required_verifying_key: Option<&[u8; 32]>,
+    ) -> Result<LedgerVerificationReport, StorageError> {
         self.with_conn(|conn| {
-            if !table_exists(conn, "evidence_chain")? {
-                return Ok(Vec::new());
+            let entries = read_evidence_chain_on_conn(conn)?;
+            verify_evidence_chain(&entries, required_verifying_key)?;
+            if entries.is_empty() {
+                return Ok(LedgerVerificationReport {
+                    entries_verified: 0,
+                    cross_table_attempts_verified: 0,
+                    cross_table_obs_batches_verified: 0,
+                    min_obs_linked_seq: None,
+                    head_entry_hash: None,
+                    signature_verified: required_verifying_key.is_some(),
+                });
             }
-            let mut stmt = conn.prepare(
-                "SELECT seq, prev_entry_hash, attempt_id, source_id, data_provenance, recorded_at,
-                        outcome, payload_jcs_hash, observations_root_hash, entry_hash, ed25519_signature_hex
-                 FROM evidence_chain ORDER BY seq ASC",
+
+            let empty_obs_root = compute_observations_root_hash(&[])?;
+            let has_link_table = table_exists(conn, "evidence_observation_link")?;
+            let min_linked_seq: Option<u64> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key=?1",
+                    [META_EVIDENCE_LINK_MIN_SEQ],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.parse::<u64>().ok());
+
+            let mut att_stmt = conn.prepare(
+                "SELECT attempt_id, source_id, request_started_at, response_received_at, outcome,
+                        http_status, payload_sha256, data_provenance, observations_written
+                 FROM ingestion_attempt WHERE attempt_id=?1",
             )?;
-            let rows = stmt.query_map([], hydrate_evidence_row)?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item?);
+
+            let mut attempts_checked = 0usize;
+            let mut obs_batches_checked = 0usize;
+
+            for entry in &entries {
+                let Some(att) = att_stmt
+                    .query_row([entry.attempt_id.as_str()], hydrate_attempt_row)
+                    .optional()?
+                else {
+                    return Err(StorageError::Ledger(LedgerError::CrossTableMismatch {
+                        seq: entry.seq,
+                        reason: format!(
+                            "missing linked ingestion_attempt row `{}`",
+                            entry.attempt_id
+                        ),
+                    }));
+                };
+
+                if att.source_id != entry.source_id
+                    || att.data_provenance != entry.provenance
+                    || att.outcome != entry.outcome
+                {
+                    return Err(StorageError::Ledger(LedgerError::CrossTableMismatch {
+                        seq: entry.seq,
+                        reason: format!(
+                            "ingestion_attempt `{}` metadata diverged from evidence_chain",
+                            entry.attempt_id
+                        ),
+                    }));
+                }
+                if let Some(expected_payload_sha) = entry.payload_jcs_hash {
+                    let expected_hex = expected_payload_sha.to_hex();
+                    if att.payload_sha256.as_deref() != Some(expected_hex.as_str()) {
+                        return Err(StorageError::Ledger(LedgerError::CrossTableMismatch {
+                            seq: entry.seq,
+                            reason: format!(
+                                "ingestion_attempt `{}` payload_sha256 diverged from evidence_chain",
+                                entry.attempt_id
+                            ),
+                        }));
+                    }
+                }
+                attempts_checked += 1;
+
+                if entry.observations_root_hash == empty_obs_root {
+                    if has_link_table {
+                        let seq_i64 = i64::try_from(entry.seq).unwrap_or(i64::MAX);
+                        let link_cnt: i64 = conn.query_row(
+                            "SELECT COUNT(*) FROM evidence_observation_link WHERE seq=?1",
+                            [seq_i64],
+                            |r| r.get(0),
+                        )?;
+                        if link_cnt != 0 {
+                            return Err(StorageError::Ledger(LedgerError::CrossTableMismatch {
+                                seq: entry.seq,
+                                reason: "unexpected observation links on empty-observation entry"
+                                    .to_owned(),
+                            }));
+                        }
+                    }
+                    obs_batches_checked += 1;
+                } else if has_link_table {
+                    let seq_i64 = i64::try_from(entry.seq).unwrap_or(i64::MAX);
+                    let link_cnt: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM evidence_observation_link WHERE seq=?1",
+                        [seq_i64],
+                        |r| r.get(0),
+                    )?;
+                    let must_be_linked =
+                        link_cnt > 0 || min_linked_seq.is_some_and(|min_s| entry.seq >= min_s);
+                    if must_be_linked {
+                        if link_cnt == 0 {
+                            return Err(StorageError::Ledger(LedgerError::CrossTableMismatch {
+                                seq: entry.seq,
+                                reason: "missing evidence_observation_link rows for non-empty batch"
+                                    .to_owned(),
+                            }));
+                        }
+                        let mut join_stmt = conn.prepare_cached(
+                            "SELECT o.event_id, o.source_id, o.room_id, o.metric_id, o.value_status,
+                                    o.value, o.unit, o.provider_observed_at, o.gateway_received_at,
+                                    o.time_basis, o.mapping_version, o.data_provenance,
+                                    o.source_event_identity, o.revision
+                             FROM evidence_observation_link l
+                             INNER JOIN observation o ON o.event_id = l.event_id
+                             WHERE l.seq=?1
+                             ORDER BY l.ord ASC",
+                        )?;
+                        let rows = join_stmt.query_map([seq_i64], hydrate_observation_row)?;
+                        let mut loaded_obs =
+                            Vec::with_capacity(usize::try_from(link_cnt).unwrap_or(0));
+                        for r in rows {
+                            loaded_obs.push(r?);
+                        }
+                        if loaded_obs.len() != usize::try_from(link_cnt).unwrap_or(usize::MAX) {
+                            return Err(StorageError::Ledger(LedgerError::CrossTableMismatch {
+                                seq: entry.seq,
+                                reason: "one or more linked observation rows were deleted from observation table"
+                                    .to_owned(),
+                            }));
+                        }
+                        let recomputed_root: Sha256Digest =
+                            compute_observations_root_hash(&loaded_obs)?;
+                        if recomputed_root != entry.observations_root_hash {
+                            return Err(StorageError::Ledger(LedgerError::CrossTableMismatch {
+                                seq: entry.seq,
+                                reason: format!(
+                                    "observation table tampering detected: expected root {}, recomputed {}",
+                                    entry.observations_root_hash, recomputed_root
+                                ),
+                            }));
+                        }
+                        obs_batches_checked += 1;
+                    }
+                }
             }
-            Ok(out)
+
+            Ok(LedgerVerificationReport {
+                entries_verified: entries.len(),
+                cross_table_attempts_verified: attempts_checked,
+                cross_table_obs_batches_verified: obs_batches_checked,
+                min_obs_linked_seq: min_linked_seq,
+                head_entry_hash: entries.last().map(|e| e.entry_hash.to_hex()),
+                signature_verified: required_verifying_key.is_some(),
+            })
         })
     }
 
-    fn open_fresh_connection(&self) -> Result<Connection, StorageError> {
-        match &self.target {
-            PoolTarget::EmptyInMemoryFallback => {
+    /// Returns `(Connection, is_poolable_real_file)`.
+    fn open_fresh_connection(&self) -> Result<(Connection, bool), StorageError> {
+        let raw_path = &self.target.raw_path;
+        let canonical_path = match fs::symlink_metadata(raw_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(StorageError::SymlinkOrSpecialFileRejected {
+                        path: raw_path.clone(),
+                    });
+                }
+                fs::canonicalize(raw_path).map_err(|source| StorageError::Io {
+                    path: raw_path.clone(),
+                    source,
+                })?
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let conn = Connection::open_in_memory()?;
                 conn.execute_batch(LEDGER_DDL)?;
                 conn.pragma_update(None, "query_only", "ON")?;
-                Ok(conn)
+                return Ok((conn, false));
             }
-            PoolTarget::File {
-                canonical_path,
-                mode: SqliteReadMode::LiveWal,
-            } => {
+            Err(source) => {
+                return Err(StorageError::Io {
+                    path: raw_path.clone(),
+                    source,
+                });
+            }
+        };
+
+        match self.target.mode {
+            SqliteReadMode::LiveWal => {
                 let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-                let conn = Connection::open_with_flags(canonical_path, flags)?;
+                let conn = Connection::open_with_flags(&canonical_path, flags)?;
                 conn.pragma_update(None, "busy_timeout", 5_000_i64)?;
                 conn.pragma_update(None, "query_only", "ON")?;
-                Ok(conn)
+                Ok((conn, true))
             }
-            PoolTarget::File {
-                canonical_path,
-                mode: SqliteReadMode::ImmutableSnapshot,
-            } => {
-                let uri = format_sqlite_immutable_uri(canonical_path);
+            SqliteReadMode::ImmutableSnapshot => {
+                let uri = format_sqlite_immutable_uri(&canonical_path);
                 let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
                     | OpenFlags::SQLITE_OPEN_URI
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX;
                 let conn = Connection::open_with_flags(uri, flags)?;
                 conn.pragma_update(None, "query_only", "ON")?;
-                Ok(conn)
+                Ok((conn, true))
             }
         }
     }
 
-    fn checkout(&self) -> Result<Connection, StorageError> {
+    fn checkout(&self) -> Result<(Connection, bool), StorageError> {
         if let Ok(mut guard) = self.idle.lock() {
             if let Some(conn) = guard.pop() {
-                return Ok(conn);
+                return Ok((conn, true));
             }
         }
         self.open_fresh_connection()
@@ -191,11 +378,32 @@ impl SqliteReaderPool {
     where
         F: FnOnce(&Connection) -> Result<T, StorageError>,
     {
-        let conn = self.checkout()?;
-        let res = op(&conn);
-        self.checkin(conn);
-        res
+        run_in_place_if_multithread(|| {
+            let (conn, poolable) = self.checkout()?;
+            let res = op(&conn);
+            if poolable {
+                self.checkin(conn);
+            }
+            res
+        })
     }
+}
+
+fn read_evidence_chain_on_conn(conn: &Connection) -> Result<Vec<EvidenceChainEntry>, StorageError> {
+    if !table_exists(conn, "evidence_chain")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT seq, prev_entry_hash, attempt_id, source_id, data_provenance, recorded_at,
+                outcome, payload_jcs_hash, observations_root_hash, entry_hash, ed25519_signature_hex
+         FROM evidence_chain ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map([], hydrate_evidence_row)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
 }
 
 fn format_sqlite_immutable_uri(canonical_path: &Path) -> String {
@@ -439,6 +647,190 @@ impl ReadOnlyStore for SqliteReaderPool {
         .map_err(CoreError::from)
     }
 
+    fn series_summarized_minmax(
+        &self,
+        room_id: &RoomId,
+        metric: MetricId,
+        since: UtcTimestamp,
+        max_points: usize,
+        provenance: DataProvenance,
+    ) -> Result<SummarizedSeries, CoreError> {
+        self.with_conn(|conn| {
+            let since_iso = since.to_rfc3339_millis_z();
+            let stats_sql = format!(
+                "SELECT COUNT(*), MIN(value), MAX(value), AVG(value)
+                 FROM observation
+                 WHERE room_id=?1 AND metric_id=?2 AND data_provenance=?3
+                   AND value_status='OBSERVED' AND {SQL_EFFECTIVE_TIME_EXPR} >= ?4"
+            );
+            let mut stats_stmt = conn.prepare_cached(&stats_sql)?;
+            let (cnt_i64, min_v, max_v, avg_v): (i64, Option<f64>, Option<f64>, Option<f64>) =
+                stats_stmt.query_row(
+                    params![
+                        room_id.as_str(),
+                        metric.wire_id(),
+                        provenance.as_sql_str(),
+                        &since_iso
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+            let total_count = usize::try_from(cnt_i64).unwrap_or(0);
+            if total_count == 0 {
+                return Ok(SummarizedSeries {
+                    total_count: 0,
+                    min_value: None,
+                    max_value: None,
+                    avg_value: None,
+                    points: Vec::new(),
+                });
+            }
+
+            let stream_sql = format!(
+                "SELECT {SQL_EFFECTIVE_TIME_EXPR} AS t, value
+                 FROM observation
+                 WHERE room_id=?1 AND metric_id=?2 AND data_provenance=?3
+                   AND value_status='OBSERVED' AND {SQL_EFFECTIVE_TIME_EXPR} >= ?4
+                 ORDER BY {SQL_EFFECTIVE_TIME_EXPR} ASC"
+            );
+            let mut stmt = conn.prepare_cached(&stream_sql)?;
+
+            if total_count <= max_points || max_points < 4 {
+                let rows = stmt.query_map(
+                    params![
+                        room_id.as_str(),
+                        metric.wire_id(),
+                        provenance.as_sql_str(),
+                        &since_iso
+                    ],
+                    hydrate_point_row,
+                )?;
+                let points = collect_points(rows)?;
+                return Ok(SummarizedSeries {
+                    total_count: points.len(),
+                    min_value: min_v,
+                    max_value: max_v,
+                    avg_value: avg_v,
+                    points,
+                });
+            }
+
+            // O(max_points) streaming Min-Max downsampler (`RT-08a`):
+            // Produces the exact same vertices as `downsample_minmax(&all_points, max_points)`
+            // without materializing hundreds of thousands of intermediate structs or parsing
+            // non-extrema RFC 3339 strings.
+            let middle_len = total_count - 2;
+            let n_buckets = ((max_points - 2) / 2).max(1);
+            let step = (middle_len as f64) / (n_buckets as f64);
+            let bucket_hi = |b: usize| -> usize {
+                if b + 1 < n_buckets {
+                    (((b + 1) as f64) * step) as usize
+                } else {
+                    middle_len
+                }
+            };
+
+            let mut out = Vec::with_capacity(max_points);
+            let mut cur_b: usize = 0;
+            let mut cur_hi = bucket_hi(0);
+            let mut b_min: Option<(usize, FiniteF64, String)> = None;
+            let mut b_max: Option<(usize, FiniteF64, String)> = None;
+            let mut last_pt: Option<TimeSeriesPoint> = None;
+
+            let flush_bucket = |out: &mut Vec<TimeSeriesPoint>,
+                                b_min: &mut Option<(usize, FiniteF64, String)>,
+                                b_max: &mut Option<(usize, FiniteF64, String)>|
+             -> Result<(), StorageError> {
+                if let (Some((min_i, min_val, min_ts)), Some((max_i, max_val, max_ts))) =
+                    (b_min.take(), b_max.take())
+                {
+                    let min_pt = TimeSeriesPoint {
+                        t: UtcTimestamp::parse_rfc3339_strict(&min_ts)?,
+                        value: min_val,
+                    };
+                    if min_i == max_i {
+                        out.push(min_pt);
+                    } else {
+                        let max_pt = TimeSeriesPoint {
+                            t: UtcTimestamp::parse_rfc3339_strict(&max_ts)?,
+                            value: max_val,
+                        };
+                        if min_i < max_i {
+                            out.push(min_pt);
+                            out.push(max_pt);
+                        } else {
+                            out.push(max_pt);
+                            out.push(min_pt);
+                        }
+                    }
+                }
+                Ok(())
+            };
+
+            let mut rows = stmt.query(params![
+                room_id.as_str(),
+                metric.wire_id(),
+                provenance.as_sql_str(),
+                &since_iso
+            ])?;
+            let mut idx: usize = 0;
+            while let Some(row) = rows.next()? {
+                let val_raw: f64 = row.get(1)?;
+                let value =
+                    FiniteF64::try_new(val_raw).map_err(|e| to_sql_conv_err(1, e.to_string()))?;
+
+                if idx == 0 {
+                    let ts_raw: String = row.get(0)?;
+                    let t = UtcTimestamp::parse_rfc3339_strict(&ts_raw)
+                        .map_err(|e| to_sql_conv_err(0, e.to_string()))?;
+                    out.push(TimeSeriesPoint { t, value });
+                } else if idx + 1 >= total_count {
+                    let ts_raw: String = row.get(0)?;
+                    let t = UtcTimestamp::parse_rfc3339_strict(&ts_raw)
+                        .map_err(|e| to_sql_conv_err(0, e.to_string()))?;
+                    last_pt = Some(TimeSeriesPoint { t, value });
+                } else {
+                    let m_idx = idx - 1;
+                    while cur_b + 1 < n_buckets && m_idx >= cur_hi {
+                        flush_bucket(&mut out, &mut b_min, &mut b_max)?;
+                        cur_b += 1;
+                        cur_hi = bucket_hi(cur_b);
+                    }
+                    let need_min = match &b_min {
+                        None => true,
+                        Some((_, prev_min, _)) => value < *prev_min,
+                    };
+                    let need_max = match &b_max {
+                        None => true,
+                        Some((_, prev_max, _)) => value >= *prev_max,
+                    };
+                    if need_min || need_max {
+                        let ts_raw: String = row.get(0)?;
+                        if need_min {
+                            b_min = Some((m_idx, value, ts_raw.clone()));
+                        }
+                        if need_max {
+                            b_max = Some((m_idx, value, ts_raw));
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            flush_bucket(&mut out, &mut b_min, &mut b_max)?;
+            if let Some(last) = last_pt {
+                out.push(last);
+            }
+
+            Ok(SummarizedSeries {
+                total_count,
+                min_value: min_v,
+                max_value: max_v,
+                avg_value: avg_v,
+                points: out,
+            })
+        })
+        .map_err(CoreError::from)
+    }
+
     fn window_observations(
         &self,
         room_id: &RoomId,
@@ -455,9 +847,9 @@ impl ReadOnlyStore for SqliteReaderPool {
                         data_provenance, source_event_identity, revision
                  FROM observation
                  WHERE room_id=?1 AND source_id=?2 AND metric_id=?3 AND data_provenance=?4
-                   AND ({SQL_EFFECTIVE_TIME_EXPR}) >= ?5
-                   AND ({SQL_EFFECTIVE_TIME_EXPR}) < ?6
-                 ORDER BY ({SQL_EFFECTIVE_TIME_EXPR}) ASC, rowid ASC"
+                   AND {SQL_EFFECTIVE_TIME_EXPR} >= ?5
+                   AND {SQL_EFFECTIVE_TIME_EXPR} < ?6
+                 ORDER BY {SQL_EFFECTIVE_TIME_EXPR} ASC"
             );
             let mut stmt = conn.prepare_cached(&sql)?;
             let rows = stmt.query_map(
@@ -493,6 +885,7 @@ impl ReadOnlyStore for SqliteReaderPool {
                 "SELECT gateway_received_at
                  FROM observation
                  WHERE room_id=?1 AND metric_id=?2 AND data_provenance=?3
+                   AND value_status='OBSERVED'
                    AND provider_observed_at IS NULL
                    AND gateway_received_at >= ?4 AND gateway_received_at <= ?5
                  ORDER BY gateway_received_at ASC",
@@ -572,7 +965,10 @@ impl ReadOnlyStore for SqliteReaderPool {
                     }
                     let ord_u8 = u8::try_from(ord_raw.clamp(1, 99)).unwrap_or(1);
                     let order = DisplayOrder::try_new(ord_u8)?;
-                    let label = SafeLabelZh::try_new(lbl_raw)?;
+                    let label = match SafeLabelZh::try_new(lbl_raw) {
+                        Ok(valid) => valid,
+                        Err(_) => SafeLabelZh::try_new(mid.spec().default_label_zh)?,
+                    };
                     stored.insert(
                         mid,
                         DisplayFieldSetting {
@@ -742,7 +1138,9 @@ fn hydrate_attempt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IngestionAtt
     })
 }
 
-fn hydrate_observation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ObservationRecord> {
+pub(crate) fn hydrate_observation_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ObservationRecord> {
     let ev_raw: String = row.get(0)?;
     let src_raw: String = row.get(1)?;
     let room_raw: String = row.get(2)?;

@@ -88,4 +88,13 @@ pub enum LedgerError {
         /// Static verification failure reason.
         reason: &'static str,
     },
+
+    /// Cross-table audit detected tampering or deletion between `evidence_chain` and `ingestion_attempt` / `observation`.
+    #[error("ledger cross-table integrity violation at seq {seq}: {reason}")]
+    CrossTableMismatch {
+        /// 1-based sequence index where persisted table rows diverged from the hash chain.
+        seq: u64,
+        /// Detailed explanation of the missing or mutated row.
+        reason: String,
+    },
 }

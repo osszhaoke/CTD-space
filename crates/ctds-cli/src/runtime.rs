@@ -18,13 +18,14 @@ use ctds_governance::{HttpAccessPolicy, IpCidr};
 use ctds_http::{spawn_http_server, HttpAppState, StaticAssetSource};
 use ctds_ledger::{Ed25519MemorySigner, EvidenceSigner};
 use ctds_storage::{
-    enforce_and_verify_0600, init_default_config_file, load_node_config_from_path, SqliteReadMode,
-    SqliteReaderPool, SqliteWriterHandle,
+    compute_config_sha256, enforce_and_verify_0600, init_default_config_file,
+    load_node_config_from_path, SqliteReadMode, SqliteReaderPool, SqliteWriterHandle,
 };
 use ctds_types::UtcTimestamp;
+use zeroize::Zeroizing;
 
 #[cfg(feature = "eight-sleep")]
-use ctds_storage::{load_config_json_from_path, save_config_json_atomic};
+use ctds_storage::update_config_json_locked;
 
 use crate::cli::{ServeArgs, DEFAULT_CONFIG_REL_PATH};
 
@@ -67,6 +68,34 @@ pub fn resolve_config_path(cli_config: Option<&Path>) -> PathBuf {
     cli_config.map_or_else(|| PathBuf::from(DEFAULT_CONFIG_REL_PATH), Path::to_path_buf)
 }
 
+/// Anchors a relative `db_path` against the workspace/bundle root inferred from `config_path`
+/// so Finder `.command` launches and cross-directory CLI invocations never create a split-brain DB.
+#[must_use]
+pub fn anchor_relative_db_path(config_path: &Path, db_path: &str) -> String {
+    if db_path.is_empty() || db_path == ":memory:" {
+        return db_path.to_owned();
+    }
+    let p = Path::new(db_path);
+    if p.is_absolute() {
+        return db_path.to_owned();
+    }
+    let Some(cfg_dir) = config_path.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return db_path.to_owned();
+    };
+    if cfg_dir.ends_with("var/ctds-c01") {
+        if let Some(root) = cfg_dir.parent().and_then(Path::parent) {
+            if !root.as_os_str().is_empty() {
+                return root.join(p).to_string_lossy().into_owned();
+            }
+        }
+        return db_path.to_owned();
+    }
+    if config_path.is_absolute() {
+        return cfg_dir.join(p).to_string_lossy().into_owned();
+    }
+    db_path.to_owned()
+}
+
 /// Loads [`NodeConfig`] from `config_path` and applies optional `--db-path` override.
 ///
 /// # Errors
@@ -85,65 +114,65 @@ pub fn load_effective_config(
         })?;
     if let Some(db) = db_override {
         cfg.db_path = db.to_string_lossy().into_owned();
+    } else {
+        cfg.db_path = anchor_relative_db_path(config_path, &cfg.db_path);
     }
     Ok(cfg)
 }
 
-/// File-backed [`ConfigReloader`] watching `(mtime, byte_len)` of `config.json` to hot-resume
+/// File-backed [`ConfigReloader`] watching the SHA-256 content digest of `config.json` to hot-resume
 /// `AuthPaused` sources when an operator runs `ctds bind-*`.
+///
+/// `last_sha256` is updated **only** after `load_node_config_from_path` validates the new file,
+/// guaranteeing same-second equal-length edits are detected and transient parse errors never poison reloads.
 #[derive(Debug)]
 pub struct FileConfigReloader {
     config_path: PathBuf,
     db_override: Option<PathBuf>,
     sandbox_mode: bool,
-    last_stamp: Mutex<Option<(Option<SystemTime>, u64)>>,
+    last_sha256: Mutex<Option<[u8; 32]>>,
 }
 
 impl FileConfigReloader {
-    /// Creates a new `FileConfigReloader` seeded with the current file metadata of `config_path`.
+    /// Creates a new `FileConfigReloader` seeded with the current SHA-256 digest of `config_path`.
     #[must_use]
     pub fn new(config_path: PathBuf, db_override: Option<PathBuf>, sandbox_mode: bool) -> Self {
-        let initial = fs::symlink_metadata(&config_path)
-            .ok()
-            .map(|m| (m.modified().ok(), m.len()));
+        let initial = compute_config_sha256(&config_path).ok();
         Self {
             config_path,
             db_override,
             sandbox_mode,
-            last_stamp: Mutex::new(initial),
+            last_sha256: Mutex::new(initial),
         }
     }
 }
 
 impl ConfigReloader for FileConfigReloader {
     fn reload_if_changed(&self) -> std::result::Result<Option<NodeConfig>, CoreError> {
-        let Ok(meta) = fs::symlink_metadata(&self.config_path) else {
+        let Ok(cur_sha) = compute_config_sha256(&self.config_path) else {
             return Ok(None);
         };
-        let stamp = (meta.modified().ok(), meta.len());
-        let changed = match self.last_stamp.lock() {
-            Ok(mut guard) => {
-                if *guard == Some(stamp) {
-                    false
-                } else {
-                    *guard = Some(stamp);
-                    true
-                }
-            }
-            Err(_) => false,
+        let unchanged = match self.last_sha256.lock() {
+            Ok(guard) => *guard == Some(cur_sha),
+            Err(_) => return Ok(None),
         };
-        if !changed {
+        if unchanged {
             return Ok(None);
         }
         let mut cfg = load_node_config_from_path(&self.config_path, self.sandbox_mode, false)?;
         if let Some(ref db) = self.db_override {
             cfg.db_path = db.to_string_lossy().into_owned();
+        } else {
+            cfg.db_path = anchor_relative_db_path(&self.config_path, &cfg.db_path);
+        }
+        if let Ok(mut guard) = self.last_sha256.lock() {
+            *guard = Some(cur_sha);
         }
         Ok(Some(cfg))
     }
 }
 
-/// Atomic `0600` disk persister synchronizing refreshed OAuth tokens into `config.json`
+/// Cross-process locked, atomic `0600` disk persister synchronizing refreshed OAuth tokens into `config.json`
 /// when compiled with `--features eight-sleep`.
 #[cfg(feature = "eight-sleep")]
 #[derive(Debug)]
@@ -172,44 +201,44 @@ impl ctds_connectors::eight_sleep::live::BedAuthStatePersister for FileBedAuthPe
         let Ok(_guard) = self.write_lock.lock() else {
             return;
         };
-        let Ok(mut doc) = load_config_json_from_path(&self.config_path) else {
-            return;
-        };
-        if let Some(es_obj) = doc
-            .as_object_mut()
-            .and_then(|root| root.get_mut("eight_sleep"))
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            if let Some(ref b) = session.bearer_token {
-                es_obj.insert(
-                    "bearer_token".to_owned(),
-                    serde_json::Value::String(b.expose_secret().to_owned()),
-                );
+        let res = update_config_json_locked(&self.config_path, self.sandbox_mode, |doc| {
+            if let Some(es_obj) = doc
+                .as_object_mut()
+                .and_then(|root| root.get_mut("eight_sleep"))
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                if let Some(ref b) = session.bearer_token {
+                    es_obj.insert(
+                        "bearer_token".to_owned(),
+                        serde_json::Value::String(b.expose_secret().to_owned()),
+                    );
+                }
+                if let Some(ref r) = session.refresh_token {
+                    es_obj.insert(
+                        "refresh_token".to_owned(),
+                        serde_json::Value::String(r.expose_secret().to_owned()),
+                    );
+                }
+                if let Some(exp) = session.token_expires_at {
+                    es_obj.insert("token_expires_at".to_owned(), serde_json::json!(exp));
+                }
+                if let Some(ref uid) = session.user_id {
+                    es_obj.insert(
+                        "user_id".to_owned(),
+                        serde_json::Value::String(uid.expose_secret().to_owned()),
+                    );
+                }
+                if let Some(ref did) = session.device_id {
+                    es_obj.insert(
+                        "device_id".to_owned(),
+                        serde_json::Value::String(did.expose_secret().to_owned()),
+                    );
+                }
             }
-            if let Some(ref r) = session.refresh_token {
-                es_obj.insert(
-                    "refresh_token".to_owned(),
-                    serde_json::Value::String(r.expose_secret().to_owned()),
-                );
-            }
-            if let Some(exp) = session.token_expires_at {
-                es_obj.insert("token_expires_at".to_owned(), serde_json::json!(exp));
-            }
-            if let Some(ref uid) = session.user_id {
-                es_obj.insert(
-                    "user_id".to_owned(),
-                    serde_json::Value::String(uid.expose_secret().to_owned()),
-                );
-            }
-            if let Some(ref did) = session.device_id {
-                es_obj.insert(
-                    "device_id".to_owned(),
-                    serde_json::Value::String(did.expose_secret().to_owned()),
-                );
-            }
-            if let Err(e) = save_config_json_atomic(&self.config_path, &doc, self.sandbox_mode) {
-                tracing::warn!(error = %e, "failed to persist refreshed bed OAuth session to config.json");
-            }
+            Ok(())
+        });
+        if let Err(e) = res {
+            tracing::warn!(error = %e, "failed to persist refreshed bed OAuth session to config.json");
         }
     }
 }
@@ -229,22 +258,31 @@ pub fn load_optional_ed25519_signer(
                 path.display()
             )
         })?;
-        fs::read_to_string(path)
-            .with_context(|| format!("failed reading signing key file `{}`", path.display()))?
+        Zeroizing::new(
+            fs::read_to_string(path)
+                .with_context(|| format!("failed reading signing key file `{}`", path.display()))?,
+        )
     } else if let Ok(env_hex) = std::env::var("CTDS_ED25519_SEED_HEX") {
-        if env_hex.trim().is_empty() {
+        let wrapped = Zeroizing::new(env_hex);
+        if wrapped.trim().is_empty() {
             return Ok(None);
         }
-        env_hex
+        wrapped
     } else {
         return Ok(None);
     };
 
-    let decoded = hex::decode(raw_hex.trim())
-        .context("Ed25519 signing seed must be 64 hexadecimal characters (32 bytes)")?;
-    let mut seed: [u8; 32] = decoded
-        .try_into()
-        .map_err(|_| anyhow!("Ed25519 signing seed must be exactly 32 bytes (64 hex chars)"))?;
+    let decoded = Zeroizing::new(
+        hex::decode(raw_hex.trim())
+            .context("Ed25519 signing seed must be 64 hexadecimal characters (32 bytes)")?,
+    );
+    if decoded.len() != 32 {
+        return Err(anyhow!(
+            "Ed25519 signing seed must be exactly 32 bytes (64 hex chars)"
+        ));
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&decoded);
     let signer = Ed25519MemorySigner::from_seed_bytes(&seed);
     seed.fill(0);
     Ok(Some(Arc::new(signer)))

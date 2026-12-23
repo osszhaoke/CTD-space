@@ -441,14 +441,68 @@ async fn run_config_watcher_loop(
     }
 }
 
+fn opt_secret_changed(
+    old_sec: Option<&ctds_types::SecretString>,
+    new_sec: Option<&ctds_types::SecretString>,
+) -> bool {
+    match (old_sec, new_sec) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            !ctds_governance::verify_constant_time_secret(a, b.expose_secret().as_bytes())
+        }
+    }
+}
+
 fn mqtt_binding_changed(old_cfg: &NodeConfig, new_cfg: &NodeConfig) -> bool {
     old_cfg.source.binding_revision != new_cfg.source.binding_revision
+        || old_cfg.source.source_id != new_cfg.source.source_id
+        || old_cfg.room_id != new_cfg.room_id
         || old_cfg.source.mqtt_mode != new_cfg.source.mqtt_mode
         || old_cfg.source.mqtt_listen_host != new_cfg.source.mqtt_listen_host
         || old_cfg.source.mqtt_listen_port != new_cfg.source.mqtt_listen_port
         || old_cfg.source.mqtt_broker_url != new_cfg.source.mqtt_broker_url
         || old_cfg.source.mqtt_expected_sensor_id != new_cfg.source.mqtt_expected_sensor_id
         || old_cfg.source.mqtt_username != new_cfg.source.mqtt_username
+        || opt_secret_changed(
+            old_cfg.source.mqtt_password.as_ref(),
+            new_cfg.source.mqtt_password.as_ref(),
+        )
+}
+
+#[cfg(feature = "eight-sleep")]
+fn bed_client_config_changed(old_cfg: &NodeConfig, new_cfg: &NodeConfig) -> bool {
+    old_cfg.bed_microenv.binding_revision != new_cfg.bed_microenv.binding_revision
+        || old_cfg.bed_microenv.mode != new_cfg.bed_microenv.mode
+        || old_cfg.bed_microenv.source_id != new_cfg.bed_microenv.source_id
+        || old_cfg.bed_microenv.base_url != new_cfg.bed_microenv.base_url
+        || old_cfg.bed_microenv.auth_url != new_cfg.bed_microenv.auth_url
+        || old_cfg.bed_microenv.timezone != new_cfg.bed_microenv.timezone
+        || old_cfg.timeout_s != new_cfg.timeout_s
+        || opt_secret_changed(
+            old_cfg.bed_microenv.email.as_ref(),
+            new_cfg.bed_microenv.email.as_ref(),
+        )
+        || opt_secret_changed(
+            old_cfg.bed_microenv.password.as_ref(),
+            new_cfg.bed_microenv.password.as_ref(),
+        )
+        || opt_secret_changed(
+            old_cfg.bed_microenv.client_id.as_ref(),
+            new_cfg.bed_microenv.client_id.as_ref(),
+        )
+        || opt_secret_changed(
+            old_cfg.bed_microenv.client_secret.as_ref(),
+            new_cfg.bed_microenv.client_secret.as_ref(),
+        )
+        || opt_secret_changed(
+            old_cfg.bed_microenv.bearer_token.as_ref(),
+            new_cfg.bed_microenv.bearer_token.as_ref(),
+        )
+        || opt_secret_changed(
+            old_cfg.bed_microenv.refresh_token.as_ref(),
+            new_cfg.bed_microenv.refresh_token.as_ref(),
+        )
 }
 
 async fn run_primary_ag_loop(
@@ -512,6 +566,16 @@ async fn run_primary_ag_loop(
             );
             if cfg_rx.has_changed().unwrap_or(false) {
                 let new_cfg = Arc::clone(&cfg_rx.borrow_and_update());
+                if new_cfg.room_id != cfg.room_id
+                    || new_cfg.room_name_zh != cfg.room_name_zh
+                    || new_cfg.source.source_id != cfg.source.source_id
+                {
+                    let _ = register_configured_sources(&new_cfg, &*writer, &*clock);
+                }
+                let next_policy = BackoffPolicy::standard(
+                    u64::from(new_cfg.poll_interval_s),
+                    u64::from(new_cfg.max_backoff_s),
+                );
                 let new_rev = new_cfg.source.binding_revision;
                 let prev_status = lifecycle_db_status(&state);
                 state = step_source_lifecycle(
@@ -520,7 +584,7 @@ async fn run_primary_ag_loop(
                         new_revision: new_rev,
                         active_mode: true,
                     },
-                    policy,
+                    next_policy,
                 );
                 let next_status = lifecycle_db_status(&state);
                 if prev_status != next_status {
@@ -736,6 +800,12 @@ async fn run_supervised_mqtt_session(
                 MqttWaitEvent::Cancelled => break,
                 MqttWaitEvent::ConfigChanged => {
                     let new_cfg = Arc::clone(&cfg_rx.borrow_and_update());
+                    if new_cfg.room_id != cfg.room_id
+                        || new_cfg.room_name_zh != cfg.room_name_zh
+                        || new_cfg.source.source_id != cfg.source.source_id
+                    {
+                        let _ = register_configured_sources(&new_cfg, &**writer, &**clock);
+                    }
                     let switched_out = new_cfg.source.mode != SourceOperatingMode::Live
                         || new_cfg.source.protocol != SouthboundProtocol::Mqtt;
                     let needs_rebind = switched_out || mqtt_binding_changed(cfg, &new_cfg);
@@ -942,7 +1012,7 @@ async fn run_bed_microenv_loop(
     sandbox_mode: bool,
     tick_interval: Duration,
 ) {
-    let policy =
+    let init_policy =
         BackoffPolicy::standard(u64::from(cfg.poll_interval_s), u64::from(cfg.max_backoff_s));
     let init_evt = match cfg.bed_microenv.mode {
         BedConnectorMode::Ready => SourceEvent::RegisteredReady {
@@ -963,7 +1033,8 @@ async fn run_bed_microenv_loop(
             }
         }
     };
-    let mut state = step_source_lifecycle(SourceLifecycleState::Unregistered, init_evt, policy);
+    let mut state =
+        step_source_lifecycle(SourceLifecycleState::Unregistered, init_evt, init_policy);
     let mut step_idx: u32 = 0;
 
     #[cfg(feature = "eight-sleep")]
@@ -975,16 +1046,29 @@ async fn run_bed_microenv_loop(
         if cancel.is_cancelled() {
             break;
         }
+        let mut policy =
+            BackoffPolicy::standard(u64::from(cfg.poll_interval_s), u64::from(cfg.max_backoff_s));
 
         if cfg_rx.has_changed().unwrap_or(false) {
             let new_cfg = Arc::clone(&cfg_rx.borrow_and_update());
+            if new_cfg.room_id != cfg.room_id
+                || new_cfg.bed_microenv.source_id != cfg.bed_microenv.source_id
+                || new_cfg.bed_microenv.timezone != cfg.bed_microenv.timezone
+            {
+                let _ = register_configured_sources(&new_cfg, &*writer, &*clock);
+            }
+            policy = BackoffPolicy::standard(
+                u64::from(new_cfg.poll_interval_s),
+                u64::from(new_cfg.max_backoff_s),
+            );
             let active_mode = match new_cfg.bed_microenv.mode {
                 BedConnectorMode::Ready => false,
                 BedConnectorMode::Synthetic => true,
                 BedConnectorMode::Live => cfg!(feature = "eight-sleep"),
             };
             let prev_status = lifecycle_db_status(&state);
-            let prev_rev = cfg.bed_microenv.binding_revision;
+            #[cfg(feature = "eight-sleep")]
+            let rebuild_client = bed_client_config_changed(&cfg, &new_cfg);
             state = step_source_lifecycle(
                 state,
                 SourceEvent::ConfigRebound {
@@ -1005,11 +1089,9 @@ async fn run_bed_microenv_loop(
             }
             cfg = new_cfg;
             #[cfg(feature = "eight-sleep")]
-            if cfg.bed_microenv.binding_revision > prev_rev {
+            if rebuild_client {
                 live_client = build_bed_live_client(&cfg, bed_persister.clone(), sandbox_mode);
             }
-            #[cfg(not(feature = "eight-sleep"))]
-            let _ = prev_rev;
         }
 
         let now = clock.now_utc();

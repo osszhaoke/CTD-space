@@ -264,6 +264,26 @@ mod tests {
         let reloaded = reloader.reload_if_changed()?;
         assert_eq!(reloaded.map(|c| c.source.binding_revision.get()), Some(2));
         assert!(reloader.reload_if_changed()?.is_none());
+
+        // Red Team RT-05b: transient malformed JSON must NOT poison `last_sha256`,
+        // and same-second equal-byte-length edits (`11883` -> `11884`) MUST be detected via SHA-256!
+        fs::write(&cfg_path, b"{broken-json")?;
+        assert!(reloader.reload_if_changed().is_err());
+        assert!(bind::cmd_bind_mqtt(&cfg_path, &mqtt_args).is_err());
+        fs::remove_file(&cfg_path)?;
+        assert_eq!(bind::cmd_init_config(&cfg_path)?, 0);
+        let mut mqtt_args_same_len = mqtt_args;
+        mqtt_args_same_len.listen_port = 11884;
+        assert_eq!(bind::cmd_bind_mqtt(&cfg_path, &mqtt_args_same_len)?, 0);
+        let recovered = reloader.reload_if_changed()?;
+        assert_eq!(recovered.map(|c| c.source.mqtt_listen_port), Some(11884));
+
+        // Red Team RT-07b: relative `db_path` anchors to workspace root when `--config` is `<root>/var/ctds-c01/config.json`
+        let anchored = super::runtime::anchor_relative_db_path(
+            std::path::Path::new("/opt/starmap/var/ctds-c01/config.json"),
+            "var/ctds-c01/ctds_c01.sqlite3",
+        );
+        assert_eq!(anchored, "/opt/starmap/var/ctds-c01/ctds_c01.sqlite3");
         Ok(())
     }
 }

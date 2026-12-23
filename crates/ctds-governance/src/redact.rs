@@ -91,13 +91,20 @@ fn redact_bearer_tokens(input: &str) -> String {
         out.push_str("Bearer ");
         let after = rest.get(idx + "bearer ".len()..).unwrap_or("");
         let trimmed = after.trim_start_matches(' ');
+        if trimmed.starts_with("[MASKED_TOKEN]") {
+            out.push_str("[MASKED_TOKEN]");
+            rest = trimmed.get("[MASKED_TOKEN]".len()..).unwrap_or("");
+            continue;
+        }
+        // Include standard Base64 `/` as well as URL-safe/JWT/opaque token bytes (`~`, `:`, `+`, `=`)
         let tok_len = trimmed
             .bytes()
             .take_while(|b| {
-                b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.' | b'=' | b'+')
+                b.is_ascii_alphanumeric()
+                    || matches!(*b, b'_' | b'-' | b'.' | b'=' | b'+' | b'/' | b'~' | b':')
             })
             .count();
-        if tok_len >= 12 {
+        if tok_len >= 4 {
             out.push_str("[MASKED_TOKEN]");
             rest = trimmed.get(tok_len..).unwrap_or("");
         } else {
@@ -110,21 +117,37 @@ fn redact_bearer_tokens(input: &str) -> String {
 }
 
 fn redact_query_tokens(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(idx) = find_ascii_case_insensitive(rest, "token=") {
-        let prefix = rest.get(..idx + "token=".len()).unwrap_or("");
-        out.push_str(prefix);
-        let after = rest.get(idx + "token=".len()..).unwrap_or("");
-        let val_len = after
-            .bytes()
-            .take_while(|b| !b.is_ascii_whitespace() && *b != b'&' && *b != b'"' && *b != b'\'')
-            .count();
-        out.push_str("[MASKED]");
-        rest = after.get(val_len..).unwrap_or("");
+    const QUERY_SECRET_KEYS: [&str; 5] = [
+        "token=",
+        "password=",
+        "client_secret=",
+        "api_key=",
+        "secret=",
+    ];
+    let mut current = input.to_owned();
+    for needle in QUERY_SECRET_KEYS {
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        while let Some(idx) = find_ascii_case_insensitive(rest, needle) {
+            let prefix = rest.get(..idx + needle.len()).unwrap_or("");
+            out.push_str(prefix);
+            let after = rest.get(idx + needle.len()..).unwrap_or("");
+            if after.starts_with("[MASKED]") {
+                out.push_str("[MASKED]");
+                rest = after.get("[MASKED]".len()..).unwrap_or("");
+                continue;
+            }
+            let val_len = after
+                .bytes()
+                .take_while(|b| !b.is_ascii_whitespace() && *b != b'&' && *b != b'"' && *b != b'\'')
+                .count();
+            out.push_str("[MASKED]");
+            rest = after.get(val_len..).unwrap_or("");
+        }
+        out.push_str(rest);
+        current = out;
     }
-    out.push_str(rest);
-    out
+    current
 }
 
 fn redact_location_paths(input: &str) -> String {

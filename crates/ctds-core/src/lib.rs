@@ -41,7 +41,7 @@ pub use ports::{
     AdminDisplayFieldsDto, AdminSettingsWriter, AppendReceipt, CapabilitiesDto, Clock,
     CloudSyncSnapshot, CloudSyncStatusProvider, HealthDto, LedgerCounts, LedgerWriter,
     PodReadyDescriptorDto, QueryService, ReadOnlyStore, ReadinessDto, RoomsListDto, SeriesBounds,
-    TimeSeriesPoint,
+    SummarizedSeries, TimeSeriesPoint,
 };
 pub use projection::{
     build_metric_series, build_room_display, default_ag_display_settings, resolve_history_source,

@@ -21,23 +21,20 @@ pub mod schema;
 pub mod writer_actor;
 
 pub use config_fs::{
-    default_config_template_json, enforce_and_verify_0600, init_default_config_file,
-    load_config_json_from_path, load_node_config_from_path, save_config_json_atomic,
-    MAX_CONFIG_FILE_BYTES,
+    compute_config_sha256, default_config_template_json, enforce_and_verify_0600,
+    init_default_config_file, load_config_json_from_path, load_node_config_from_path,
+    save_config_json_atomic, update_config_json_locked, zeroize_json_value, MAX_CONFIG_FILE_BYTES,
 };
 pub use error::StorageError;
-pub use reader_pool::{SqliteReadMode, SqliteReaderPool};
+pub use reader_pool::{LedgerVerificationReport, SqliteReadMode, SqliteReaderPool};
 pub use schema::{
     initialize_writable_connection, table_exists, EVIDENCE_CHAIN_META_VERSION, LEDGER_DDL,
-    SQL_EFFECTIVE_TIME_EXPR, STORE_SCHEMA_VERSION,
+    META_EVIDENCE_LINK_MIN_SEQ, SQL_EFFECTIVE_TIME_EXPR, STORE_SCHEMA_VERSION,
 };
 pub use writer_actor::SqliteWriterHandle;
 
 /// Architectural DAG tier of `ctds-storage`.
 pub const DAG_TIER: u8 = 3;
-
-/// Indicates whether optional `sqlcipher` encryption support was enabled at compile time.
-pub const SQLCIPHER_ENABLED: bool = cfg!(feature = "sqlcipher");
 
 /// Verifies that `ctds-storage` sits strictly above Tier 0, Tier 1, and Tier 2 crates.
 #[must_use]
@@ -272,10 +269,14 @@ mod tests {
         assert_eq!(r2.observations_inserted, 0);
         assert_eq!(r2.evidence_entry.seq, 2);
 
-        // Verify persisted signed evidence chain
+        // Verify persisted signed evidence chain AND cross-table observation/attempt bindings
         let chain = reader.read_evidence_chain()?;
         assert_eq!(chain.len(), 2);
         verify_evidence_chain(&chain, Some(&pk))?;
+        let full_report = reader.verify_full_ledger(Some(&pk))?;
+        assert_eq!(full_report.entries_verified, 2);
+        assert_eq!(full_report.cross_table_attempts_verified, 2);
+        assert_eq!(full_report.cross_table_obs_batches_verified, 2);
 
         // Save display settings via LoopbackAdminCap
         let admin_cap = LoopbackAdminCap::local_cli_operator();
@@ -474,6 +475,24 @@ mod tests {
                  ORDER BY metric_id ASC"
                     .to_owned(),
             ),
+            (
+                "window_observations",
+                format!(
+                    "EXPLAIN QUERY PLAN SELECT event_id FROM observation
+                     WHERE room_id='demo-room-01' AND source_id='ag-room-01' AND metric_id='co2' AND data_provenance='LIVE'
+                       AND {SQL_EFFECTIVE_TIME_EXPR} >= '2026-11-08T11:00:00.000Z'
+                       AND {SQL_EFFECTIVE_TIME_EXPR} < '2026-11-08T12:00:00.000Z'
+                     ORDER BY {SQL_EFFECTIVE_TIME_EXPR} ASC"
+                ),
+            ),
+            (
+                "last_success_attempt",
+                "EXPLAIN QUERY PLAN SELECT attempt_id FROM ingestion_attempt
+                 WHERE source_id='ag-room-01' AND data_provenance='LIVE'
+                   AND outcome IN ('OK', 'MQTT_OK', 'MQTT_DUPLICATE')
+                 ORDER BY request_started_at DESC, rowid DESC LIMIT 1"
+                    .to_owned(),
+            ),
         ];
 
         for (name, eqp_sql) in queries {
@@ -491,6 +510,138 @@ mod tests {
                 "{name} must never materialize a temporary sort/distinct B-Tree: {joined}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_full_ledger_proves_duplicate_natural_keys_and_detects_cross_table_tampering(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use ctds_ledger::{Ed25519MemorySigner, EvidenceSigner, LedgerError};
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("tamper_audit.sqlite3");
+        let signer = Ed25519MemorySigner::from_seed_bytes(&[0x5A_u8; 32]);
+        let vk = signer.public_key_bytes();
+
+        let writer = SqliteWriterHandle::spawn_file(&db_path, Some(Arc::new(signer)))?;
+        let reader = SqliteReaderPool::open(&db_path, SqliteReadMode::LiveWal, 2)?;
+
+        let src = SourceId::try_new("ag-room-01")?;
+        let room = RoomId::try_new("demo-room-01")?;
+        let t1 = UtcTimestamp::parse_rfc3339_strict("2026-11-08T12:00:00Z")?;
+        let t2 = UtcTimestamp::parse_rfc3339_strict("2026-11-08T12:00:05Z")?;
+
+        // Batch 1 inserts observation with natural-key EventId
+        let nat_key = NaturalEventKey::LocalReceipt {
+            protocol_tag: "mqtt-local",
+            receipt_ms: t1.as_unix_millis(),
+        };
+        let (ev_id, ident) = derive_event_id(&src, &nat_key, MetricId::Co2);
+        let obs1 = ObservationRecord {
+            event_id: ev_id.clone(),
+            source_id: src.clone(),
+            room_id: room.clone(),
+            metric_id: MetricId::Co2,
+            reading: ValueReading::Observed(FiniteF64::try_new(420.0)?),
+            unit: "ppm".to_owned(),
+            time: ObservationTime::ReceiptOnly {
+                gateway_received_at: t1,
+            },
+            mapping_version: "ag-local-v1".to_owned(),
+            data_provenance: DataProvenance::Live,
+            source_event_identity: Some(ident.clone()),
+            revision: 1,
+        };
+        let att1 = IngestionAttemptRecord {
+            attempt_id: AttemptId::try_new("att-cross-1")?,
+            source_id: src.clone(),
+            request_started_at: t1,
+            response_received_at: Some(t1),
+            outcome: "OK".to_owned(),
+            http_status: Some(200),
+            payload_sha256: Some("d".repeat(64)),
+            data_provenance: DataProvenance::Live,
+            observations_written: 1,
+        };
+        let rec1 = writer.append_attempt_batch(
+            att1,
+            vec![obs1],
+            Some(Sha256Digest::from_hex(&"d".repeat(64))?),
+        )?;
+        assert_eq!(rec1.observations_inserted, 1);
+
+        // Batch 2 arrives with the SAME EventId (`ON CONFLICT DO NOTHING`) but a different timestamp & value.
+        // `observations_root_hash` MUST commit to the persisted observation (`420.0 @ t1`), not the discarded duplicate!
+        let obs2_dup = ObservationRecord {
+            event_id: ev_id,
+            source_id: src.clone(),
+            room_id: room,
+            metric_id: MetricId::Co2,
+            reading: ValueReading::Observed(FiniteF64::try_new(999.0)?),
+            unit: "ppm".to_owned(),
+            time: ObservationTime::ReceiptOnly {
+                gateway_received_at: t2,
+            },
+            mapping_version: "ag-local-v1".to_owned(),
+            data_provenance: DataProvenance::Live,
+            source_event_identity: Some("id-co2-1".to_owned()),
+            revision: 1,
+        };
+        let att2 = IngestionAttemptRecord {
+            attempt_id: AttemptId::try_new("att-cross-2")?,
+            source_id: src,
+            request_started_at: t2,
+            response_received_at: Some(t2),
+            outcome: "MQTT_DUPLICATE".to_owned(),
+            http_status: None,
+            payload_sha256: Some("d".repeat(64)),
+            data_provenance: DataProvenance::Live,
+            observations_written: 0,
+        };
+        let rec2 = writer.append_attempt_batch(
+            att2,
+            vec![obs2_dup],
+            Some(Sha256Digest::from_hex(&"d".repeat(64))?),
+        )?;
+        assert_eq!(rec2.observations_inserted, 0);
+
+        let report = reader.verify_full_ledger(Some(&vk))?;
+        assert_eq!(report.entries_verified, 2);
+        assert_eq!(report.cross_table_attempts_verified, 2);
+        assert_eq!(report.cross_table_obs_batches_verified, 2);
+        assert!(report.signature_verified);
+
+        drop(reader);
+        writer.shutdown();
+
+        // Simulate privileged offline attacker dropping `no_update_observation` trigger, mutating `observation.value`,
+        // and restoring the trigger without touching `evidence_chain`.
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path)?;
+            raw_conn.execute_batch(
+                "DROP TRIGGER no_update_observation;
+                 UPDATE observation SET value = 888.0;
+                 CREATE TRIGGER no_update_observation
+                 BEFORE UPDATE ON observation
+                 BEGIN
+                     SELECT RAISE(ABORT, 'APPEND_ONLY_VIOLATION: observation cannot be updated');
+                 END;",
+            )?;
+        }
+
+        let tampered_reader =
+            SqliteReaderPool::open(&db_path, SqliteReadMode::ImmutableSnapshot, 1)?;
+        let err = tampered_reader.verify_full_ledger(Some(&vk));
+        assert!(
+            matches!(
+                err,
+                Err(StorageError::Ledger(LedgerError::CrossTableMismatch {
+                    seq: 1,
+                    ..
+                }))
+            ),
+            "expected CrossTableMismatch on tampered observation row, got: {err:?}"
+        );
         Ok(())
     }
 }

@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use ctds_connectors::{
 use ctds_core::{Clock, CoreQueryService, NodeConfig, QueryService, ReadOnlyStore};
 use ctds_governance::{HttpAccessPolicy, ReadAccessCap};
 use ctds_http::{spawn_http_server, HttpAppState, StaticAssetId, StaticAssetSource};
-use ctds_ledger::{verify_evidence_chain, Ed25519MemorySigner, EvidenceSigner};
+use ctds_ledger::{Ed25519MemorySigner, EvidenceSigner};
 use ctds_storage::{SqliteReadMode, SqliteReaderPool, SqliteWriterHandle};
 use ctds_types::{heating_level_to_celsius, FiniteF64, ALL_BED_MICROENV_METRICS};
 use serde_json::{json, Value};
@@ -27,7 +27,8 @@ use crate::runtime::{load_effective_config, select_readonly_mode, SystemUtcClock
 const REAL_PROD_DB_REL_PATH: &str = "var/ctds-c01/ctds_c01.sqlite3";
 
 /// `ctds verify-ledger`: opens SQLite strictly in `ImmutableSnapshot` (`?mode=ro&immutable=1`)
-/// mode and verifies every SHA-256 `prev_entry_hash -> entry_hash` link (plus optional Ed25519 signatures).
+/// mode and verifies every SHA-256 `prev_entry_hash -> entry_hash` link, Ed25519 signatures (if key
+/// provided), AND cross-table cryptographic integrity against `ingestion_attempt` and `observation`.
 ///
 /// # Errors
 /// Returns an error if config loading, public key hex decoding, or immutable SQLite opening fails.
@@ -52,14 +53,15 @@ pub fn cmd_verify_ledger(
     let reader = SqliteReaderPool::open(&cfg.db_path, select_readonly_mode(&cfg.db_path), 1)
         .with_context(|| format!("failed to open immutable ledger `{}`", cfg.db_path))?;
     let counts = reader.counts()?;
-    let entries = reader.read_evidence_chain()?;
 
-    if entries.is_empty() && counts.attempts > 0 {
+    if counts.evidence_entries == 0 && counts.attempts > 0 {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "result": "LEGACY_UNMIGRATED",
                 "entries_verified": 0,
+                "cross_table_attempts_verified": 0,
+                "cross_table_obs_batches_verified": 0,
                 "head_entry_hash": Value::Null,
                 "signature_verified": false,
                 "counts": counts,
@@ -68,16 +70,18 @@ pub fn cmd_verify_ledger(
         return Ok(0);
     }
 
-    match verify_evidence_chain(&entries, vk_opt.as_ref()) {
-        Ok(()) => {
-            let head_hex = entries.last().map(|e| e.entry_hash.to_hex());
+    match reader.verify_full_ledger(vk_opt.as_ref()) {
+        Ok(report) => {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "result": "PASS",
-                    "entries_verified": entries.len(),
-                    "head_entry_hash": head_hex,
-                    "signature_verified": vk_opt.is_some(),
+                    "entries_verified": report.entries_verified,
+                    "cross_table_attempts_verified": report.cross_table_attempts_verified,
+                    "cross_table_obs_batches_verified": report.cross_table_obs_batches_verified,
+                    "min_obs_linked_seq": report.min_obs_linked_seq,
+                    "head_entry_hash": report.head_entry_hash,
+                    "signature_verified": report.signature_verified,
                     "counts": counts,
                 }))?
             );
@@ -88,7 +92,7 @@ pub fn cmd_verify_ledger(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "result": "FAIL",
-                    "entries_verified": entries.len(),
+                    "entries_verified": counts.evidence_entries,
                     "detail": err.to_string(),
                     "counts": counts,
                 }))?
@@ -104,10 +108,17 @@ pub fn cmd_verify_ledger(
 /// # Errors
 /// Returns an error if temporary sandbox creation or immutable snapshot inspection fails.
 pub async fn cmd_self_test(config_path: &Path, db_override: Option<&Path>) -> Result<i32> {
-    let real_db = Path::new(REAL_PROD_DB_REL_PATH);
-    let live_wal_active = Path::new(&format!("{REAL_PROD_DB_REL_PATH}-wal")).exists();
+    let cfg = load_effective_config(config_path, db_override, true)?;
+    let real_db: PathBuf = if Path::new(REAL_PROD_DB_REL_PATH).is_file() {
+        PathBuf::from(REAL_PROD_DB_REL_PATH)
+    } else if cfg.db_path.ends_with(REAL_PROD_DB_REL_PATH) && Path::new(&cfg.db_path).is_file() {
+        PathBuf::from(&cfg.db_path)
+    } else {
+        PathBuf::from(REAL_PROD_DB_REL_PATH)
+    };
+    let live_wal_active = Path::new(&format!("{}-wal", real_db.display())).exists();
     let sha_before = if real_db.is_file() && !live_wal_active {
-        Some(compute_file_sha256(real_db)?)
+        Some(compute_file_sha256(&real_db)?)
     } else {
         None
     };
@@ -116,7 +127,6 @@ pub async fn cmd_self_test(config_path: &Path, db_override: Option<&Path>) -> Re
     let sandbox_res = run_isolated_fullstack_sandbox().await;
 
     // 2. Inspect configured DB strictly via `?mode=ro&immutable=1` (zero `-wal`/`-shm` creation!)
-    let cfg = load_effective_config(config_path, db_override, true)?;
     let reader = SqliteReaderPool::open(&cfg.db_path, select_readonly_mode(&cfg.db_path), 1)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemUtcClock);
     let svc = CoreQueryService::new(reader, cfg.clone(), clock, None);
@@ -140,6 +150,24 @@ pub async fn cmd_self_test(config_path: &Path, db_override: Option<&Path>) -> Re
         .map(|m| m.metric_id)
         .collect();
 
+    let labels_html_safe = disp
+        .metrics
+        .iter()
+        .map(|m| (m.label_zh.as_str(), m.unit))
+        .chain(
+            disp.eight_sleep
+                .metrics
+                .iter()
+                .map(|m| (m.label_zh, m.unit)),
+        )
+        .all(|(lbl, unit)| {
+            !lbl.chars()
+                .any(|c| matches!(c, '<' | '>' | '"' | '\'' | '&'))
+                && !unit
+                    .chars()
+                    .any(|c| matches!(c, '<' | '>' | '"' | '\'' | '&'))
+        });
+
     let lvl_m17 = heating_level_to_celsius(FiniteF64::try_new(-17.0)?);
     let lvl_0 = heating_level_to_celsius(FiniteF64::try_new(0.0)?);
     let ui_checks = preview_html.contains(r#"data-theme="dark""#)
@@ -151,6 +179,7 @@ pub async fn cmd_self_test(config_path: &Path, db_override: Option<&Path>) -> Re
         && !admin_html.contains("https://")
         && disp.metrics.len() >= 5
         && actual_bed_ids == expected_bed_ids
+        && labels_html_safe
         && (lvl_m17.get() - 25.0).abs() < f64::EPSILON
         && (lvl_0.get() - 27.0).abs() < f64::EPSILON;
 
@@ -158,7 +187,7 @@ pub async fn cmd_self_test(config_path: &Path, db_override: Option<&Path>) -> Re
     let mut db_unmutated = true;
     if let Some(before) = sha_before {
         if real_db.is_file() {
-            let after = compute_file_sha256(real_db)?;
+            let after = compute_file_sha256(&real_db)?;
             db_unmutated = before == after;
         } else {
             db_unmutated = false;
@@ -229,8 +258,16 @@ async fn run_isolated_fullstack_sandbox() -> Result<usize> {
         return Err(anyhow!("sandbox synthetic round failed: {round:?}"));
     }
 
-    let entries = reader.read_evidence_chain()?;
-    verify_evidence_chain(&entries, Some(&pub_key))?;
+    let report = reader.verify_full_ledger(Some(&pub_key))?;
+    if report.entries_verified < 2
+        || report.cross_table_attempts_verified != report.entries_verified
+        || report.cross_table_obs_batches_verified != report.entries_verified
+    {
+        writer.shutdown();
+        return Err(anyhow!(
+            "sandbox cross-table ledger report mismatch: {report:?}"
+        ));
+    }
 
     // Bind live ephemeral loopback TCP HTTP server and verify core & UI routes
     let room_id = cfg.room_id.clone();
@@ -283,7 +320,7 @@ async fn run_isolated_fullstack_sandbox() -> Result<usize> {
     srv.shutdown().await;
     drop(reader);
     writer.shutdown();
-    Ok(entries.len())
+    Ok(report.entries_verified)
 }
 
 fn compute_file_sha256(path: &Path) -> Result<[u8; 32]> {

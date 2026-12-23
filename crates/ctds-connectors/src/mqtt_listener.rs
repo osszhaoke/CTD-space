@@ -295,6 +295,7 @@ async fn handle_mqtt_client(
         .max(handshake_timeout.as_secs_f64())
         .min(180.0);
     let idle_timeout = Duration::from_secs_f64(idle_secs);
+    let mut qos2_inflight = std::collections::HashSet::<u16>::new();
 
     loop {
         let next_pkt = tokio::select! {
@@ -352,6 +353,24 @@ async fn handle_mqtt_client(
                         break;
                     }
                 };
+                if pub_frame.qos == 2 {
+                    if let Some(pid) = pub_frame.packet_id {
+                        if qos2_inflight.contains(&pid) {
+                            let rec = ReadOnlyMqttOutbound::PubRec {
+                                proto_level,
+                                packet_id: pid,
+                            };
+                            if send_readonly_mqtt_packet(&mut stream, &rec, None, None)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
                 let outcome = match ingest_mqtt_message(
                     &*writer,
                     &cfg,
@@ -386,6 +405,9 @@ async fn handle_mqtt_client(
                     }
                 } else if pub_frame.qos == 2 {
                     if let Some(pid) = pub_frame.packet_id {
+                        if qos2_inflight.len() < 256 {
+                            qos2_inflight.insert(pid);
+                        }
                         let rec = ReadOnlyMqttOutbound::PubRec {
                             proto_level,
                             packet_id: pid,
@@ -410,6 +432,7 @@ async fn handle_mqtt_client(
                 // PUBREL -> PUBCOMP
                 if let (Some(&hi), Some(&lo)) = (pkt_body.first(), pkt_body.get(1)) {
                     let pid = (u16::from(hi) << 8) | u16::from(lo);
+                    qos2_inflight.remove(&pid);
                     let comp = ReadOnlyMqttOutbound::PubComp {
                         proto_level,
                         packet_id: pid,
