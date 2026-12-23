@@ -7,6 +7,12 @@ all-features = true
 version = 2
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
+ignore = [
+    # Informational unmaintained notice for chrono (used strictly for UTC RFC 3339 parsing/formatting; no local-tz/CVE impact).
+    "RUSTSEC-2026-0543",
+    # AVX-512 backend-only bug in curve25519-dalek; CTDS does not enable AVX-512 SIMD backend (uses portable u64 backend).
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 version = 2
@@ -30,6 +36,7 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
     { crate = "openssl-sys", reason = "CTDS mandates pure-Rust rustls + rustls-platform-verifier with zero external OpenSSL C build dependency." },
     { crate = "openssl", reason = "CTDS mandates pure-Rust rustls + rustls-platform-verifier with zero external OpenSSL C build dependency." },
