@@ -27,7 +27,16 @@ echo "============================================================"
 echo "  StarMap C01 · 睡眠房 Mac 一键打包"
 echo "============================================================"
 
-# 1. 查找 Python 3.9+（macOS 自带的 /usr/bin/python3 3.9 即可）
+# 0. 检测原生 Rust 单文件引擎（存在时优先执行 Rust 绑定与自检）
+RUST_BIN=""
+for rc in "$ROOT_DIR/target/release/ctds" "$ROOT_DIR/bin/ctds"; do
+  if [[ -x "$rc" ]]; then
+    RUST_BIN="$rc"
+    break
+  fi
+done
+
+# 1. 查找 Python 3.9+（macOS 自带的 /usr/bin/python3 3.9 即可，用于 ZIP 构建与清单校验）
 PY_BIN=""
 for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3 || true)" /usr/bin/python3; do
   if [[ -n "$cand" && -x "$cand" ]]; then
@@ -60,7 +69,11 @@ except Exception:
 if [[ "$ES_HAS_CRED" -eq 0 && "$NO_PROMPT" -eq 0 ]]; then
   read -r -p "检测到本机尚未绑定 Eight Sleep，是否先绑定 Eight Sleep 再打包？[y/N] " yn || yn="n"
   if [[ "$yn" =~ ^[yY]$ ]]; then
-    PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display bind-eight-sleep
+    if [[ -n "$RUST_BIN" ]]; then
+      "$RUST_BIN" --config var/ctds-c01/config.json bind-eight-sleep --mode live
+    else
+      PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display bind-eight-sleep
+    fi
     ES_HAS_CRED="$(PYTHONPATH=development/ctds "$PY_BIN" -B -c '
 import json
 try:
@@ -81,6 +94,12 @@ fi
 #    跳过"解压现有旧包自检"这一项：旧包里的测试可能已过时，会把新包挡在门外（死锁）。
 #    新包会在第 5 步构建后单独解压自检，通过后才替换正式交付包。
 echo "[2/5] 正在运行全量自动化测试（沙箱隔离）..."
+if [[ -n "$RUST_BIN" ]]; then
+  if ! "$RUST_BIN" --config var/ctds-c01/config.json self-test >/dev/null 2>&1; then
+    echo "[ERROR] Rust 引擎全栈自检失败，终止打包！" >&2
+    exit 1
+  fi
+fi
 if ! env CTDS_TEST_SANDBOX=1 CTDS_SKIP_BUNDLE_TEST=1 PYTHONPATH=development/ctds "$PY_BIN" -B -m unittest discover -s development/ctds/tests/room_display >/dev/null 2>&1; then
   echo "[ERROR] 全量自动化测试失败，终止打包！" >&2
   exit 1

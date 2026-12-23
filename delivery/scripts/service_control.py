@@ -190,12 +190,6 @@ def cmd_start(args) -> int:
             pass
     cleanup_stale_listeners(port)
 
-    log_fd = open(LOG_FILE, "a", encoding="utf-8")
-    try:
-        os.chmod(LOG_FILE, 0o600)
-    except OSError:
-        pass
-
     if rust_bin is not None:
         env = dict(os.environ)
         cmd = [str(rust_bin), "--config", str(CONFIG_FILE), "serve"]
@@ -205,16 +199,21 @@ def cmd_start(args) -> int:
     if getattr(args, "lan", False):
         cmd.append("--lan")
 
-    # True detached background execution (POSIX start_new_session)
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(ROOT),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=log_fd,
-        stderr=log_fd,
-        start_new_session=True,
-    )
+    # True detached background execution (POSIX start_new_session; close parent log_fd immediately)
+    with open(LOG_FILE, "a", encoding="utf-8") as log_fd:
+        try:
+            os.chmod(LOG_FILE, 0o600)
+        except OSError:
+            pass
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fd,
+            stderr=log_fd,
+            start_new_session=True,
+        )
     PID_FILE.write_text(str(proc.pid), encoding="utf-8")
     try:
         os.chmod(PID_FILE, 0o600)

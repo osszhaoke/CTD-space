@@ -250,10 +250,16 @@ def build_bundle(out_zip: Path = None) -> dict:
             if db_bytes:
                 zf.writestr(_write_exec_info(f"{BUNDLE_ROOT}/var/ctds-c01/ctds_c01.sqlite3", 0o600), db_bytes)
 
-        # Recent collector log if <= 5MB
-        log_real = ROOT / "var/ctds-c01/collector.log"
-        if log_real.is_file() and log_real.stat().st_size <= 5 * 1024 * 1024:
-            zf.writestr(_write_exec_info(f"{BUNDLE_ROOT}/var/ctds-c01/collector.log", 0o600), log_real.read_bytes())
+        # Recent daemon / legacy collector logs if <= 5MB
+        extra_files = 3
+        for log_name in ("daemon.log", "collector.log"):
+            log_real = ROOT / f"var/ctds-c01/{log_name}"
+            if log_real.is_file() and log_real.stat().st_size <= 5 * 1024 * 1024:
+                zf.writestr(
+                    _write_exec_info(f"{BUNDLE_ROOT}/var/ctds-c01/{log_name}", 0o600),
+                    log_real.read_bytes(),
+                )
+                extra_files += 1
 
     # Set package permission to 0600 per Decision B
     try:
@@ -266,7 +272,7 @@ def build_bundle(out_zip: Path = None) -> dict:
         "bundle_path": str(out_zip.relative_to(ROOT)) if out_zip.is_relative_to(ROOT) else str(out_zip),
         "bytes": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
-        "files_included": len(include_paths) + 3,
+        "files_included": len(include_paths) + extra_files,
     }
 
 

@@ -1,8 +1,8 @@
 # StarMap (CTDS) · Single-Binary Rust Container Image (Zero Python Runtime, Embedded 4SEAS UI)
-FROM rust:1.85-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 WORKDIR /src
-COPY Cargo.toml Cargo.lock deny.toml ./
+COPY Cargo.toml Cargo.lock deny.toml rust-toolchain.toml ./
 COPY crates ./crates
 COPY development/ctds/room_display/static ./development/ctds/room_display/static
 

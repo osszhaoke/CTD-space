@@ -138,7 +138,8 @@ echo "[2/4] 正在扫描当前网段内的 AirGradient 监测器..."
 BIND_JSON="$(run_ctds_cli auto-bind)"
 echo "      绑定结果: $BIND_JSON"
 
-AG_MODE="$("$PY_BIN" -B -c '
+if [[ -n "$PY_BIN" ]]; then
+  AG_MODE="$("$PY_BIN" -B -c '
 import json
 try:
     with open("var/ctds-c01/config.json", encoding="utf-8") as f:
@@ -147,12 +148,17 @@ try:
 except Exception:
     print("SYNTHETIC")
 ')"
+elif echo "$BIND_JSON" | grep -q '"mode":"LIVE"'; then
+  AG_MODE="LIVE"
+else
+  AG_MODE="SYNTHETIC"
+fi
 
-if [[ "$AG_MODE" != "LIVE" && "$NO_PROMPT" -eq 0 ]]; then
+if [[ "$AG_MODE" != "LIVE" && "$NO_PROMPT" -eq 0 && -n "$PY_BIN" ]]; then
   read -r -p "未发现 AirGradient，可手动输入设备 IP（留空跳过）：" ag_ip || ag_ip=""
   ag_ip="$(echo "$ag_ip" | tr -d '[:space:]')"
   if [[ -n "$ag_ip" ]]; then
-    SET_RES="$("$PY_BIN" -B -c '
+    SET_RES="$(PYTHONPATH=development/ctds "$PY_BIN" -B -c '
 import sys, json
 from room_display import adapter, config
 ip = sys.argv[1]
@@ -180,7 +186,8 @@ except Exception as e:
 fi
 
 # 检查 Eight Sleep 凭据与连通状态 (I1)
-ES_HAS_CRED="$("$PY_BIN" -B -c '
+if [[ -n "$PY_BIN" ]]; then
+  ES_HAS_CRED="$("$PY_BIN" -B -c '
 import json
 try:
     with open("var/ctds-c01/config.json", encoding="utf-8") as f:
@@ -191,18 +198,55 @@ try:
 except Exception:
     print("0")
 ')"
+  ES_HAS_CLIENT_OAUTH="$("$PY_BIN" -B -c '
+import json, os
+try:
+    if os.environ.get("CTDS_ES_CLIENT_ID") and os.environ.get("CTDS_ES_CLIENT_SECRET"):
+        print("1")
+    else:
+        with open("var/ctds-c01/config.json", encoding="utf-8") as f:
+            c = json.load(f)
+        es = c.get("eight_sleep", {})
+        print("1" if (es.get("client_id") and es.get("client_secret")) else "0")
+except Exception:
+    print("0")
+')"
+else
+  if grep -Eq '"bearer_token"[[:space:]]*:[[:space:]]*"[^"]+"' var/ctds-c01/config.json 2>/dev/null; then
+    ES_HAS_CRED="1"
+  else
+    ES_HAS_CRED="0"
+  fi
+  if [[ -n "${CTDS_ES_CLIENT_ID:-}" && -n "${CTDS_ES_CLIENT_SECRET:-}" ]] \
+     || (grep -Eq '"client_id"[[:space:]]*:[[:space:]]*"[^"]+"' var/ctds-c01/config.json 2>/dev/null \
+         && grep -Eq '"client_secret"[[:space:]]*:[[:space:]]*"[^"]+"' var/ctds-c01/config.json 2>/dev/null); then
+    ES_HAS_CLIENT_OAUTH="1"
+  else
+    ES_HAS_CLIENT_OAUTH="0"
+  fi
+fi
 
 ES_DISPLAY_STATUS="待接入"
 
 run_interactive_bind_es() {
   if [[ -n "$RUST_BIN" ]]; then
-    local es_email="" es_pw=""
+    local es_email="" es_pw="" es_cid="" es_csec=""
     read -r -p "请输入 Eight Sleep 账号邮箱: " es_email || return 1
     es_email="$(printf '%s' "$es_email" | tr -d '[:space:]')"
     [[ -n "$es_email" ]] || return 1
     read -r -s -p "请输入 Eight Sleep 账号密码 (输入不回显): " es_pw || { echo ""; return 1; }
     echo ""
-    printf '%s\n' "$es_pw" | "$RUST_BIN" --config var/ctds-c01/config.json bind-eight-sleep --mode live --email "$es_email" --password-stdin
+    if [[ "$ES_HAS_CLIENT_OAUTH" -eq 1 ]]; then
+      printf '%s\n' "$es_pw" | "$RUST_BIN" --config var/ctds-c01/config.json bind-eight-sleep --mode live --email "$es_email" --password-stdin
+    else
+      read -r -p "请输入 Eight Sleep OAuth client_id: " es_cid || return 1
+      es_cid="$(printf '%s' "$es_cid" | tr -d '[:space:]')"
+      [[ -n "$es_cid" ]] || return 1
+      read -r -s -p "请输入 Eight Sleep OAuth client_secret (输入不回显): " es_csec || { echo ""; return 1; }
+      echo ""
+      printf '%s\n%s\n' "$es_pw" "$es_csec" | "$RUST_BIN" --config var/ctds-c01/config.json bind-eight-sleep \
+        --mode live --email "$es_email" --password-stdin --client-id "$es_cid" --client-secret-stdin
+    fi
   else
     PYTHONPATH=development/ctds "$PY_BIN" -B -m room_display --config var/ctds-c01/config.json bind-eight-sleep
   fi
@@ -242,7 +286,8 @@ else
     yn="${yn:-y}"
     if [[ "$yn" =~ ^[yY]$ ]]; then
       if run_interactive_bind_es; then
-        MODE_NOW="$("$PY_BIN" -B -c '
+        if [[ -n "$PY_BIN" ]]; then
+          MODE_NOW="$("$PY_BIN" -B -c '
 import json
 try:
     with open("var/ctds-c01/config.json", encoding="utf-8") as f:
@@ -251,6 +296,11 @@ try:
 except Exception:
     print("READY")
 ')"
+        elif grep -Eq '"mode"[[:space:]]*:[[:space:]]*"LIVE"' var/ctds-c01/config.json 2>/dev/null; then
+          MODE_NOW="LIVE"
+        else
+          MODE_NOW="READY"
+        fi
         if [[ "$MODE_NOW" == "LIVE" ]]; then
           ES_DISPLAY_STATUS="在线"
         else
@@ -337,7 +387,12 @@ chmod 0600 var/ctds-c01/daemon.pid 2>/dev/null || true
 
 READY=0
 for _ in {1..20}; do
-  if curl -fsS http://127.0.0.1:8765/readyz >/dev/null 2>&1; then
+  if ! kill -0 "$NEW_PID" 2>/dev/null; then
+    rm -f var/ctds-c01/daemon.pid
+    echo "[ERROR] 守护进程启动后提前退出 (PID $NEW_PID)，请检查 var/ctds-c01/daemon.log" >&2
+    exit 1
+  fi
+  if curl -fsS -H "Host: 127.0.0.1:8765" http://127.0.0.1:8765/readyz >/dev/null 2>&1; then
     READY=1
     break
   fi
@@ -354,7 +409,7 @@ LAN_IP=""
 if command -v ipconfig >/dev/null 2>&1; then
   LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
 fi
-if [[ -z "$LAN_IP" ]]; then
+if [[ -z "$LAN_IP" && -n "$PY_BIN" ]]; then
   LAN_IP="$("$PY_BIN" -c '
 import socket
 try:
@@ -368,7 +423,8 @@ except Exception:
 fi
 
 # 以运行中服务报告的真实连接状态为准（仅 mode=LIVE 不代表已连上设备）
-AG_DISPLAY_STATUS="$(curl -fsS "http://127.0.0.1:8765/api/v1/rooms/$(curl -fsS http://127.0.0.1:8765/api/v1/rooms 2>/dev/null | "$PY_BIN" -c 'import json,sys; print(json.load(sys.stdin)["room_id"])' 2>/dev/null)/display" 2>/dev/null | "$PY_BIN" -c '
+if [[ -n "$PY_BIN" ]]; then
+  AG_DISPLAY_STATUS="$(curl -fsS -H "Host: 127.0.0.1:8765" "http://127.0.0.1:8765/api/v1/rooms/$(curl -fsS -H "Host: 127.0.0.1:8765" http://127.0.0.1:8765/api/v1/rooms 2>/dev/null | "$PY_BIN" -c 'import json,sys; print(json.load(sys.stdin)["room_id"])' 2>/dev/null)/display" 2>/dev/null | "$PY_BIN" -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
@@ -390,6 +446,9 @@ elif proto == "mqtt":
 else:
     print("未发现设备 · 服务将持续自动扫描（设备上线后自动接入）")
 ' 2>/dev/null || echo "未知")"
+else
+  AG_DISPLAY_STATUS="已就绪 (http://127.0.0.1:8765/)"
+fi
 
 echo "============================================================"
 echo "  StarMap C01 · 部署与自检完成"
