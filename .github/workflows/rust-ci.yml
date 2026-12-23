@@ -55,4 +55,5 @@ jobs:
       - name: Supply-chain & license audit (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: check advisories bans licenses sources
+          command: check
+          arguments: advisories bans licenses sources
