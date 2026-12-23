@@ -286,11 +286,14 @@ fn write_pid_file_0600(pid_file: &Path, pid: u32) -> Result<()> {
 }
 
 fn maybe_open_browser(url: &str, no_browser_flag: bool) {
-    if no_browser_flag || std::env::var("CTDS_NO_BROWSER").is_ok() {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("open").arg(url).status();
+    if !no_browser_flag && std::env::var("CTDS_NO_BROWSER").is_err() {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("open").arg(url).status();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = url;
+        }
     }
 }
